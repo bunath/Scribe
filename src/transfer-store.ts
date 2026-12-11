@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { forgetSavedSource } from "./transfer-source";
 
 export type TransferMode = "files" | "folder";
 export type TransferStatus = "active" | "paused" | "interrupted" | "error" | "complete";
@@ -10,10 +11,15 @@ export type TransferSnapshot = {
   index: number;
   total: number;
   name: string;
+  sourceName?: string;
   phase: string;
   percent: number | null;
   bytesDone: number;
   totalBytes: number;
+  sourceId?: string;
+  startedAt?: number;
+  updatedAt?: number;
+  retryCount?: number;
   error?: string;
 };
 
@@ -29,7 +35,7 @@ function loadSnapshot(): TransferSnapshot | null {
     if (!raw) return null;
     const saved = JSON.parse(raw) as TransferSnapshot;
     if (!saved || !["me", "shared"].includes(saved.scope) || !["files", "folder"].includes(saved.mode)) return null;
-    return saved.status === "active" ? { ...saved, status: "interrupted", phase: "Arrêté · sélectionne les mêmes sources pour reprendre" } : saved;
+    return saved.status === "active" ? { ...saved, status: "interrupted", phase: "Application arrêtée", error: "L’import a été interrompu. Reprends-le pour continuer." } : saved;
   } catch { return null; }
 }
 
@@ -45,24 +51,35 @@ export const subscribeTransfer = (listener: () => void) => { listeners.add(liste
 export const getTransferSnapshot = () => snapshot;
 export const useTransferSnapshot = () => useSyncExternalStore(subscribeTransfer, getTransferSnapshot, () => null);
 
-export function beginTransfer(job: Omit<TransferSnapshot, "status" | "index" | "name" | "phase" | "percent" | "bytesDone" | "error"> & { total: number; name: string }) {
-  snapshot = { ...job, status: "active", index: 0, phase: "Préparation", percent: null, bytesDone: 0 };
+export function beginTransfer(job: Omit<TransferSnapshot, "status" | "index" | "name" | "phase" | "percent" | "bytesDone" | "error" | "startedAt" | "updatedAt"> & { total: number; name: string }) {
+  const previous = snapshot;
+  const resume = !!previous && previous.scope === job.scope && previous.dir === job.dir && previous.sourceId === job.sourceId && previous.status !== "complete";
+  const now = Date.now();
+  snapshot = { ...job, sourceName: job.name, status: "active", index: 0, phase: "Préparation", percent: null, bytesDone: 0, startedAt: resume ? previous.startedAt || now : now, updatedAt: now, retryCount: resume ? (previous.retryCount || 0) + 1 : 0 };
   notify(true);
 }
 
 export function updateTransfer(progress: Pick<TransferSnapshot, "index" | "total" | "name" | "phase" | "percent" | "bytesDone" | "totalBytes">) {
-  if (!snapshot) return;
-  snapshot = { ...snapshot, ...progress, status: "active", error: undefined };
+  if (!snapshot || snapshot.status !== "active") return;
+  snapshot = { ...snapshot, ...progress, updatedAt: Date.now(), error: undefined };
   notify(true);
 }
 
 export function markTransfer(status: TransferStatus, phase: string, error?: string) {
   if (!snapshot) return;
-  snapshot = { ...snapshot, status, phase, error };
+  snapshot = { ...snapshot, status, phase, updatedAt: Date.now(), error };
   notify(true);
 }
 
+export function markTransferOffline(message: string) {
+  if (!snapshot || snapshot.status !== "active") return;
+  snapshot = { ...snapshot, status: "error", phase: "Serveur indisponible", updatedAt: Date.now(), error: message };
+  notify(true);
+  activeController?.abort();
+}
+
 export function clearTransfer() {
+  if (snapshot?.sourceId) void forgetSavedSource(snapshot.sourceId);
   activeController = null;
   snapshot = null;
   try { localStorage.removeItem(STORAGE_KEY); } catch { /* stockage local indisponible */ }

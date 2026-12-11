@@ -47,6 +47,7 @@ function documentWords(serialized: string) {
 function WordPreview({ serialized, label }: { serialized: string; label: string }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const hasText = documentWords(serialized).trim().length > 0;
   useEffect(() => {
     let active = true;
     let editor: WordCanvas | null = null;
@@ -59,7 +60,7 @@ function WordPreview({ serialized, label }: { serialized: string; label: string 
         readonly: true,
         fonts: wordCanvasFonts(),
         overrideDefaultStyles: { fontFamily: "Comic Sans MS", fontSizePx: 16 },
-        view: { toolbar: false, outline: false, statusBar: false, verticalRuler: false },
+        view: { toolbar: false, outline: false, statusBar: false, ruler: false, verticalRuler: false, zoom: 0.62 },
       });
       const instance = editor;
       void instance.whenReady().then((handle) => handle.setDocument(data as Parameters<EditorHandle["setDocument"]>[0]))
@@ -73,8 +74,10 @@ function WordPreview({ serialized, label }: { serialized: string; label: string 
     };
   }, [serialized]);
   return <section className="history-preview-pane">
-    <header>{label}</header>
+    <header><span className="history-preview-marker" />{label}</header>
     <div className="history-preview-canvas"><div ref={host} />{status !== "ready" && <span>{status === "error" ? "Aperçu impossible" : "Préparation de l’aperçu…"}</span>}</div>
+    {status === "error" && hasText && <pre className="history-preview-text-fallback">{documentWords(serialized)}</pre>}
+    {status === "ready" && !hasText && <p className="history-preview-empty">Aucun texte dans cette version. Vérifie le résumé des changements ci-dessus.</p>}
   </section>;
 }
 
@@ -94,6 +97,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [historyCurrent, setHistoryCurrent] = useState("");
   const [historyValue, setHistoryValue] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [correction, setCorrection] = useState<Correction>(null);
   const [sentToTeacher, setSentToTeacher] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
@@ -192,9 +196,9 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     } catch (e) { setMessage(`Export impossible : ${(e as Error).message}`); }
   };
   const previewVersion = async (at: number) => {
-    setSelectedVersion(at); setHistoryLoading(true); setHistoryValue("");
+    setSelectedVersion(at); setHistoryLoading(true); setHistoryValue(""); setHistoryError("");
     try { setHistoryValue(await A.version(open.loc, at)); }
-    catch (e) { setMessage(`Aperçu impossible : ${(e as Error).message}`); }
+    catch (e) { const message = (e as Error).message; setHistoryError(message); setMessage(`Aperçu impossible : ${message}`); }
     finally { setHistoryLoading(false); }
   };
   const openHistory = async () => {
@@ -264,21 +268,32 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     {showDiff && correction && <pre className="word-diff-panel">{correctionDiff}</pre>}
     <div className="canvas-word-stage"><div ref={host} className="canvas-word-host" /></div>
     {versions && <div className="editor-overlay history-overlay" onClick={() => setVersions(null)}><aside className="editor-history-panel history-window" onClick={(event) => event.stopPropagation()}>
-      <div className="history-heading"><div><b>Historique des versions</b><small>Conservé pendant 3 semaines</small></div><button onClick={() => setVersions(null)} aria-label="Fermer"><X size={17} /></button></div>
+      <header className="history-shell-header">
+        <div className="history-title-mark"><History size={20} /></div>
+        <div className="history-title-copy"><small>RESTAURATION DU DOCUMENT</small><b>Historique des versions</b><span>Versions conservées pendant 21 jours</span></div>
+        <div className="history-title-actions"><span>{versions.length} version{versions.length === 1 ? "" : "s"}</span><button onClick={() => setVersions(null)} aria-label="Fermer l’historique"><X size={17} /></button></div>
+      </header>
       <div className="history-content">
         <nav className="history-version-list" aria-label="Versions enregistrées">
-          {historyLoading && !versions.length && <p className="muted">Chargement des versions…</p>}
-          {!historyLoading && !versions.length && <p className="muted">Aucune version enregistrée pour le moment.</p>}
-          {versions.map((version) => <button key={version.at} className={`history-item ${selectedVersion === version.at ? "selected" : ""}`} onClick={() => void previewVersion(version.at)}><b>{fmtDate(version.at)}</b><span>{version.by} · {version.role === "admin" ? "enseignant" : "membre"}</span><small>{fmtSize(version.size)}</small></button>)}
-          {editable && selectedVersion !== null && <button className="primary history-restore" onClick={() => void restore()}>Restaurer cette version</button>}
+          <div className="history-list-heading"><div><b>Points de restauration</b><small>Choisis une version pour la comparer</small></div><span>{versions.length}</span></div>
+          {historyLoading && !versions.length && <p className="history-list-empty">Chargement des versions…</p>}
+          {!historyLoading && !versions.length && <p className="history-list-empty">Aucune version n’est disponible pour ce document.</p>}
+          {versions.map((version) => <button key={version.at} className={`history-item ${selectedVersion === version.at ? "selected" : ""}`} aria-pressed={selectedVersion === version.at} onClick={() => void previewVersion(version.at)}>
+            <span className="history-item-timeline"><i /></span>
+            <span className="history-item-body"><b>{fmtDate(version.at)}</b><span>{version.by}</span><small>{version.role === "admin" ? "Enseignant" : "Membre"}<i />{fmtSize(version.size)}</small></span>
+            <span className="history-item-state">{selectedVersion === version.at ? "Sélectionnée" : "Restaurable"}</span>
+          </button>)}
+          <div className="history-list-footnote">La restauration crée une nouvelle version ; elle ne supprime pas l’historique.</div>
         </nav>
         <div className="history-compare">
           {selectedVersion === null ? <div className="history-empty-preview">Sélectionne une version pour la prévisualiser avant restauration.</div> : <>
-            <p className="history-preview-note">Compare la version choisie avec le document actuel. Les passages marqués sont les différences de texte ; la mise en page complète est visible dans les aperçus.</p>
-            {historyValue && historyCurrent && <pre className="history-text-diff">{diffWords(documentWords(historyValue), documentWords(historyCurrent)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>)}</pre>}
+            <div className="history-compare-heading"><div><small>COMPARAISON</small><b>{versions.find((version) => version.at === selectedVersion)?.by || "Version sélectionnée"}</b><span>{fmtDate(selectedVersion)}</span></div>{editable && <button className="primary history-restore" onClick={() => void restore()}><History size={15} /> Restaurer cette version</button>}</div>
+            <p className="history-preview-note">Compare les deux aperçus avant de restaurer. Les ajouts sont en vert et les suppressions en rouge.</p>
+            {historyError && <div className="history-preview-error">Aperçu indisponible : {historyError}</div>}
+            {historyValue && historyCurrent && <div className="history-diff-card"><b>Différences textuelles</b><pre className="history-text-diff">{diffWords(documentWords(historyValue), documentWords(historyCurrent)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>)}{!documentWords(historyValue).trim() && !documentWords(historyCurrent).trim() && <span className="history-no-diff">Aucun texte détecté dans ces versions. Consulte les aperçus ci-dessous.</span>}</pre></div>}
             <div className="history-preview-panes">
-              {historyValue && <WordPreview serialized={historyValue} label="Version sélectionnée · à restaurer" />}
-              {historyCurrent && <WordPreview serialized={historyCurrent} label="Document actuel" />}
+              {historyValue && <WordPreview serialized={historyValue} label="Version à restaurer" />}
+              {historyCurrent && <WordPreview serialized={historyCurrent} label="Version actuelle" />}
             </div>
             {historyLoading && <div className="history-loading"><LoaderCircle className="spin" size={17} /> Chargement de l’aperçu…</div>}
           </>}

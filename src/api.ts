@@ -39,7 +39,7 @@ async function call<T>(method: string, url: string, body?: unknown, raw?: BodyIn
     const payload = ct.includes("json") ? await res.json() : await res.text();
     if (!res.ok) {
       const error = new Error((payload as { error?: string })?.error || `Erreur ${res.status}`);
-      Object.assign(error, { scribeHttpError: true });
+      Object.assign(error, { scribeHttpError: true, status: res.status });
       throw error;
     }
     return payload as T;

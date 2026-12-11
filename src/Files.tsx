@@ -6,6 +6,7 @@ import ShareDialog from "./ShareDialog";
 import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, join, parent } from "./util";
 import { createBlankWordDocument, importDocxToWordDocument } from "./word-document";
 import { beginTransfer, clearTransfer, getTransferSnapshot, markTransfer, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
+import { filesFromSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
@@ -22,7 +23,7 @@ function FileIcon({ entry }: { entry: Entry }) {
   return <span className="file-icon text"><FileText size={19} /></span>;
 }
 
-export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; scope: "me" | "shared"; onOpen: (o: Open) => void; initialDir?: string }) {
+export default function Files({ me, scope, onOpen, initialDir = "", autoResume = false }: { me: Me; scope: "me" | "shared"; onOpen: (o: Open) => void; initialDir?: string; autoResume?: boolean }) {
   const [dir, setDir] = useState(initialDir);
   const [list, setList] = useState<Entry[]>([]);
   const [canWrite, setCanWrite] = useState(false);
@@ -37,15 +38,32 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
   const [folderSizes, setFolderSizes] = useState<Record<string, { size: number; files: number }>>({});
   const [folderSizeLoading, setFolderSizeLoading] = useState<Record<string, boolean>>({});
   const transfer = useTransferSnapshot();
+  const [savedSource, setSavedSource] = useState<SavedSource | null>(null);
+  const [savedSourcePermission, setSavedSourcePermission] = useState<"loading" | "granted" | "prompt" | "denied" | "missing">("missing");
   const input = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const uploadAbort = useRef<AbortController | null>(null);
+  const autoResumeStarted = useRef(false);
 
   useEffect(() => {
     folderInput.current?.setAttribute("webkitdirectory", "");
     folderInput.current?.setAttribute("directory", "");
   }, []);
   useEffect(() => { setDir(initialDir); }, [initialDir]);
+  useEffect(() => {
+    let active = true;
+    const id = transfer?.sourceId;
+    if (!id) { setSavedSource(null); setSavedSourcePermission("missing"); return; }
+    setSavedSourcePermission("loading");
+    void getSavedSource(id).then(async (source) => {
+      if (!active) return;
+      setSavedSource(source);
+      if (!source) { setSavedSourcePermission("missing"); return; }
+      const permission = await sourcePermission(source);
+      if (active) setSavedSourcePermission(permission);
+    }).catch(() => { if (active) { setSavedSource(null); setSavedSourcePermission("missing"); } });
+    return () => { active = false; };
+  }, [transfer?.sourceId]);
 
   const refresh = useCallback(async () => {
     try { const r = await A.ls({ scope, path: dir }); setList(r.entries); setCanWrite(r.canWrite); setErr(""); }
@@ -61,7 +79,7 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
     finally { setFolderSizeLoading((current) => ({ ...current, [key]: false })); }
   };
 
-  const upload = async (files: FileList | File[]) => {
+  const upload = async (files: FileList | File[], sourceId?: string) => {
     const selected = Array.from(files);
     if (!selected.length) return;
     if (uploadAbort.current) { setNotice("Un import est déjà en cours. Termine-le ou mets-le en pause avant d’en démarrer un autre."); return; }
@@ -70,7 +88,7 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
     if (totalBytes >= 10 * gib && !confirm(`Tu vas importer ${selected.length} fichier${selected.length > 1 ? "s" : ""} (${fmtSize(totalBytes)}). L’envoi se fera fichier par fichier, par morceaux de 8 Mo, avec reprise possible après une coupure. Continuer ?`)) return;
     setErr(""); setNotice("");
     const mode = selected.some((file) => !!(file as File & { webkitRelativePath?: string }).webkitRelativePath) ? "folder" : "files";
-    beginTransfer({ scope, dir, mode, total: selected.length, totalBytes, name: selected.length > 1 ? `${selected.length} fichiers` : selected[0].name });
+    beginTransfer({ scope, dir, mode, total: selected.length, totalBytes, name: selected.length > 1 ? `${selected.length} fichiers` : selected[0].name, sourceId });
     const controller = new AbortController(); uploadAbort.current = controller; setTransferController(controller);
     let completedBytes = 0, succeeded = 0, paused = false;
     const failures: string[] = [];
@@ -123,8 +141,12 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
     await refresh();
     if (paused) {
       const current = getTransferSnapshot();
-      if (current) { const pauseMessage = "Import mis en pause. Les morceaux reçus restent sur le serveur."; setProgress({ ...current, error: pauseMessage, phase: "En pause" }); markTransfer("paused", "En pause", pauseMessage); }
-      setNotice("Import en pause. Les morceaux déjà reçus sont conservés pour une reprise.");
+      if (current?.status === "error") {
+        setProgress(current); setErr(current.error || "Le serveur ne répond plus. Le transfert est arrêté."); setNotice("");
+      } else {
+        if (current) { const pauseMessage = "Import mis en pause. Les morceaux reçus restent sur le serveur."; setProgress({ ...current, error: pauseMessage, phase: "En pause" }); markTransfer("paused", "En pause", pauseMessage); }
+        setNotice("Import en pause. Les morceaux déjà reçus sont conservés pour une reprise.");
+      }
     } else {
       const remaining = selected.length - succeeded - failures.length;
       if (succeeded) setNotice(`${succeeded} fichier${succeeded > 1 ? "s" : ""} importé${succeeded > 1 ? "s" : ""} ✓${remaining ? ` · ${remaining} non commencé(s)` : ""}`);
@@ -136,9 +158,48 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
         if (failures.length) markTransfer("error", complete.phase, failures[0]);
         else markTransfer("complete", complete.phase);
       }
-      window.setTimeout(() => { setProgress(null); if (!failures.length) clearTransfer(); }, 8000);
+      window.setTimeout(() => setProgress(null), 8000);
     }
   };
+
+  const chooseFiles = async () => {
+    if (!supportsPersistentFilePicker()) { input.current?.click(); return; }
+    try { const picked = await pickFiles(); setSavedSource(picked.source); await upload(picked.files, picked.source.id); }
+    catch (e) { if ((e as Error).name !== "AbortError") setErr(`Sélection impossible : ${(e as Error).message}`); }
+  };
+
+  const chooseFolder = async () => {
+    if (!supportsPersistentFolderPicker()) { folderInput.current?.click(); return; }
+    try { const picked = await pickFolder(); setSavedSource(picked.source); await upload(picked.files, picked.source.id); }
+    catch (e) { if ((e as Error).name !== "AbortError") setErr(`Sélection impossible : ${(e as Error).message}`); }
+  };
+
+  const resumeSavedTransfer = async (requestAccess = false) => {
+    const pending = getTransferSnapshot();
+    if (!pending) return;
+    if (!pending.sourceId) {
+      setNotice("Cette reprise date d’une sélection sans accès persistant. Sélectionne les mêmes fichiers une dernière fois pour activer la reprise automatique ensuite.");
+      (pending.mode === "folder" ? folderInput.current : input.current)?.click();
+      return;
+    }
+    const source = savedSource;
+    if (!source) { setErr("Les accès enregistrés ne sont plus disponibles. Choisis à nouveau les fichiers une fois pour réactiver la reprise automatique."); return; }
+    try {
+      const permissionPromise = sourcePermission(source, requestAccess);
+      const permission = await permissionPromise;
+      setSavedSourcePermission(permission);
+      if (permission !== "granted") { setErr("Autorise l’accès aux fichiers dans la fenêtre du navigateur, puis réessaie."); return; }
+      const files = await filesFromSavedSource(source);
+      if (!files.length) throw new Error("Les fichiers choisis ne sont plus disponibles.");
+      await upload(files, source.id);
+    } catch (e) { setErr(`Reprise impossible : ${(e as Error).message}`); }
+  };
+
+  useEffect(() => {
+    if (!autoResume || autoResumeStarted.current || savedSourcePermission !== "granted" || !savedSource) return;
+    autoResumeStarted.current = true;
+    void resumeSavedTransfer(false);
+  }, [autoResume, savedSource, savedSourcePermission]);
 
   const create = async () => {
     const name = safeName(createName);
@@ -176,8 +237,8 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
         <div><div className="eyebrow">{me.sheetName} <span>›</span> {place}</div><h1>{place}</h1><p>{subtitle}</p></div>
         <div className="workspace-actions">
           {canWrite && <button onClick={() => { setCreateKind("folder"); setCreateName(""); }}><FolderPlus size={16} /> Nouveau dossier</button>}
-          {canWrite && <button onClick={() => folderInput.current?.click()}><Folder size={16} /> Importer un dossier</button>}
-          {canWrite && <button onClick={() => input.current?.click()}><Upload size={16} /> Importer</button>}
+          {canWrite && <button onClick={() => void chooseFolder()}><Folder size={16} /> Importer un dossier</button>}
+          {canWrite && <button onClick={() => void chooseFiles()}><Upload size={16} /> Importer</button>}
           {canWrite && <button className="primary" onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={17} /> Créer</button>}
           <input ref={input} type="file" multiple hidden onChange={(e) => { if (e.target.files) void upload(e.target.files).then(() => { e.target.value = ""; }); }} />
           <input ref={folderInput} type="file" multiple hidden onChange={(e) => { if (e.target.files) void upload(e.target.files).then(() => { e.target.value = ""; }); }} />
@@ -188,7 +249,7 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
           {crumbs.map((c, i) => <span key={i}><span className="crumb-sep">/</span><button onClick={() => setDir(crumbs.slice(0, i + 1).join("/"))}>{c}</button></span>)}</div>
         <label className="search-box"><Search size={16} /><input aria-label="Rechercher dans ce dossier" placeholder="Rechercher dans ce dossier…" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
       </div>
-      {resumableTransfer && <div className="workspace-alert transfer-recovery-banner"><span><b>Transfert à reprendre</b><small>Les morceaux déjà reçus sont conservés. Sélectionne à nouveau la même source pour continuer.</small></span><button onClick={() => (resumableTransfer.mode === "folder" ? folderInput.current : input.current)?.click()}>{resumableTransfer.mode === "folder" ? "Choisir à nouveau le dossier" : "Choisir à nouveau les fichiers"}</button></div>}
+      {resumableTransfer && <div className="workspace-alert transfer-recovery-banner"><span><b>Transfert à reprendre</b><small>{savedSource ? `« ${savedSource.name} » est mémorisé. Reprends l’envoi sans rechoisir les fichiers.` : "Cette ancienne sélection ne peut pas être retrouvée. Choisis la source une dernière fois pour activer la reprise automatique."}</small></span><button disabled={savedSourcePermission === "loading"} onClick={() => savedSource ? void resumeSavedTransfer(true) : resumableTransfer.mode === "folder" ? void chooseFolder() : void chooseFiles()}>{savedSourcePermission === "loading" ? "Recherche des fichiers…" : savedSource ? savedSourcePermission === "granted" ? "Reprendre" : "Autoriser et reprendre" : "Choisir une fois"}</button></div>}
       {progress && <div className={`upload-progress ${progress.error ? "has-error" : ""}`}>
         <div className="upload-progress-icon">{progress.error ? <X size={17} /> : progress.percent === null ? <LoaderCircle className="spin" size={17} /> : <Upload size={17} />}</div>
         <div className="upload-progress-body"><div><b>{progress.error || progress.name}</b><span>{progress.phase} · {progress.index + 1}/{progress.total}</span></div><div className="progress-track"><i className={progress.percent === null ? "indeterminate" : ""} style={progress.percent === null ? undefined : { width: `${overallProgress}%` }} /></div></div>
@@ -228,7 +289,7 @@ export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; 
             </div>
           </div>;
         })}
-        {!filtered.length && <div className="empty-files"><div className="empty-illustration"><Folder size={30} /></div><b>{query ? "Aucun résultat" : "Ce dossier est encore vide"}</b><p>{query ? "Essaie un autre nom de fichier." : canWrite ? "Ajoute des fichiers ou crée un document pour commencer." : "Les éléments ajoutés au tronc commun apparaîtront ici."}</p>{canWrite && !query && <div><button onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={16} /> Créer un document</button><button onClick={() => input.current?.click()}><Upload size={16} /> Importer des fichiers</button><button onClick={() => folderInput.current?.click()}><Folder size={16} /> Importer un dossier</button></div>}</div>}
+        {!filtered.length && <div className="empty-files"><div className="empty-illustration"><Folder size={30} /></div><b>{query ? "Aucun résultat" : "Ce dossier est encore vide"}</b><p>{query ? "Essaie un autre nom de fichier." : canWrite ? "Ajoute des fichiers ou crée un document pour commencer." : "Les éléments ajoutés au tronc commun apparaîtront ici."}</p>{canWrite && !query && <div><button onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={16} /> Créer un document</button><button onClick={() => void chooseFiles()}><Upload size={16} /> Importer des fichiers</button><button onClick={() => void chooseFolder()}><Folder size={16} /> Importer un dossier</button></div>}</div>}
       </div>
       {!canWrite && scope === "shared" && <p className="workspace-footnote">Cet emplacement est en lecture seule. L’enseignant peut ouvrir l’écriture sur des dossiers précis.</p>}
       {sharing && <ShareDialog path={sharing} onClose={() => setSharing(null)} />}

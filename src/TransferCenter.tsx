@@ -1,8 +1,8 @@
-import { AlertCircle, Check, HardDriveDownload, LoaderCircle, Pause, Play, X } from "lucide-react";
+import { AlertCircle, Check, HardDriveDownload, Info, LoaderCircle, Pause, Play, X } from "lucide-react";
 import { clearTransfer, pauseTransfer, useTransferSnapshot } from "./transfer-store";
 import { fmtSize } from "./util";
 
-export default function TransferCenter({ onResume }: { onResume: (scope: "me" | "shared") => void }) {
+export default function TransferCenter({ onResume, onDetails }: { onResume: (scope: "me" | "shared") => void; onDetails: () => void }) {
   const transfer = useTransferSnapshot();
   if (!transfer) return null;
   const percent = transfer.totalBytes ? Math.min(100, Math.round(transfer.bytesDone / transfer.totalBytes * 100)) : transfer.percent || 0;
@@ -16,8 +16,9 @@ export default function TransferCenter({ onResume }: { onResume: (scope: "me" | 
       <div className="transfer-center-heading"><b>{heading}</b><span>{transfer.phase}</span></div>
       <div className="transfer-center-detail">{transfer.name} · {transfer.index + 1}/{transfer.total} · {fmtSize(transfer.bytesDone)} / {fmtSize(transfer.totalBytes)}</div>
       <div className="transfer-center-track"><i style={{ width: `${percent}%` }} /></div>
-      {!running && transfer.status !== "complete" && <p className="transfer-center-recovery">Les morceaux reçus restent sur le serveur. Reprends en sélectionnant les mêmes fichiers ou le même dossier.</p>}
+      {!running && transfer.status !== "complete" && <p className="transfer-center-recovery">{transfer.sourceId ? "Source mémorisée : reprise possible sans rechoisir les fichiers." : "Choisis une fois la même source pour activer la reprise automatique."}</p>}
     </div>
+    <button className="transfer-details-button" onClick={onDetails} title="Ouvrir les détails du transfert"><Info size={15} /><span>Détails</span></button>
     {running
       ? <button aria-label="Mettre le transfert en pause" title="Mettre en pause" onClick={pauseTransfer}><Pause size={16} /></button>
       : transfer.status === "complete"

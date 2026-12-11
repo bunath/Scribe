@@ -1,13 +1,11 @@
 import Image from "@tiptap/extension-image";
-import Link from "@tiptap/extension-link";
 import TextAlign from "@tiptap/extension-text-align";
-import Underline from "@tiptap/extension-underline";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { A, type Me } from "./api";
+import { A, type Me, type Version } from "./api";
 import type { Open } from "./App";
-import { diffHtml, docTitle, exportHtml, exportPdf, exportWord, fmtDate } from "./util";
+import { diffHtml, docTitle, exportHtml, exportPdf, exportWord, fmtDate, fmtSize } from "./util";
 
 type Corr = { base: string; html: string; at: number; status: string } | null;
 
@@ -19,16 +17,17 @@ export default function Editor({ me, open, onClose }: { me: Me; open: Open; onCl
   const [msg, setMsg] = useState("");
   const [corr, setCorr] = useState<Corr>(null);
   const [showDiff, setShowDiff] = useState(false);
-  const [versions, setVersions] = useState<number[] | null>(null);
+  const [empty, setEmpty] = useState(false);
+  const [versions, setVersions] = useState<Version[] | null>(null);
   const [preview, setPreview] = useState<{ v: number; html: string } | null>(null);
   const timer = useRef<number>();
   const ready = useRef(false);
   const shareId = useRef<string | undefined>(loc.share);
 
   const editor = useEditor({
-    extensions: [StarterKit, Underline, Link.configure({ openOnClick: false }), Image, TextAlign.configure({ types: ["heading", "paragraph"] })],
+    extensions: [StarterKit.configure({ link: { openOnClick: false } }), Image, TextAlign.configure({ types: ["heading", "paragraph"] })],
     editable,
-    onUpdate: () => { if (ready.current && editable) { setState("dirty"); schedule(); } },
+    onUpdate: ({ editor: current }) => { setEmpty(current.isEmpty); if (ready.current && editable) { setState("dirty"); schedule(); } },
   }, [editable]);
 
   const save = useCallback(async (snap = false) => {
@@ -57,7 +56,7 @@ export default function Editor({ me, open, onClose }: { me: Me; open: Open; onCl
         const c = shareId.current ? await A.correction(shareId.current).catch(() => null) : null;
         setCorr(c);
         if (corrector && c?.status === "pending") html = c.html;
-        editor.commands.setContent(html, false); ready.current = true; setState("saved");
+        editor.commands.setContent(html, { emitUpdate: false }); setEmpty(editor.isEmpty); ready.current = true; setState("saved");
       } catch (e) { setState("error"); setMsg((e as Error).message); }
     })();
   }, [editor]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -66,12 +65,26 @@ export default function Editor({ me, open, onClose }: { me: Me; open: Open; onCl
   const title = docTitle(open.name);
   const pending = corr?.status === "pending";
 
-  const openVersions = async () => setVersions(await A.versions(loc));
-  const pickVersion = async (v: number) => setPreview({ v, html: await A.version(loc, v) });
+  const openVersions = async () => {
+    try { setVersions(await A.versions(loc)); setPreview(null); }
+    catch (e) { setMsg((e as Error).message); }
+  };
+  const pickVersion = async (version: Version) => {
+    try { setPreview({ v: version.at, html: await A.version(loc, version.at) }); }
+    catch (e) { setMsg((e as Error).message); }
+  };
   const insertImage = () => {
     const i = document.createElement("input"); i.type = "file"; i.accept = "image/*";
     i.onchange = () => { const f = i.files?.[0]; if (!f) return; const r = new FileReader(); r.onload = () => editor?.chain().focus().setImage({ src: String(r.result) }).run(); r.readAsDataURL(f); };
     i.click();
+  };
+  const sendForCorrection = async () => {
+    if (!loc.path) return;
+    try {
+      const existing = (await A.shares()).outgoing.find((s) => s.path === loc.path);
+      await A.share(loc.path, existing?.with || [], true, existing?.mode || "view");
+      setMsg("Envoyé à l’enseignant pour correction ✓");
+    } catch (e) { setMsg((e as Error).message); }
   };
   const T = ({ on, act, label, title: t }: { on?: boolean; act: () => void; label: string; title: string }) =>
     <button type="button" title={t} className={on ? "on" : ""} onMouseDown={(e) => { e.preventDefault(); act(); }}>{label}</button>;
@@ -84,7 +97,8 @@ export default function Editor({ me, open, onClose }: { me: Me; open: Open; onCl
         <b>{title}</b>{corrector && <span className="tag">mode correction</span>}{!editable && <span className="tag">lecture seule</span>}
         <span className="grow" />
         <span className={`muted st-${state}`}>{{ loading: "Chargement…", saved: "Enregistré ✓", dirty: "Modifié…", saving: "Enregistrement…", error: "Erreur" }[state]}{msg && ` — ${msg}`}</span>
-        <button onClick={openVersions}>Historique</button>
+        {me.role === "user" && !loc.share && <button className="send-correction" onClick={() => void sendForCorrection()}>Envoyer à l’enseignant pour correction</button>}
+        <button onClick={openVersions}>Historique · 21 jours</button>
         <button onClick={() => editor && exportWord(title, editor.getHTML())}>Word</button>
         <button onClick={() => editor && exportHtml(title, editor.getHTML())}>HTML</button>
         <button onClick={() => editor && exportPdf(title, editor.getHTML())}>PDF</button>
@@ -115,20 +129,21 @@ export default function Editor({ me, open, onClose }: { me: Me; open: Open; onCl
         <div className="banner">
           {corrector ? "Corrections enregistrées : l'élève les verra marquées." : "Ton enseignant a corrigé ce document."}{" "}
           <button onClick={() => setShowDiff(!showDiff)}>{showDiff ? "Revenir au texte" : "Voir les corrections"}</button>
-          {!corrector && me.role === "user" && <button className="primary" onClick={async () => { try { await A.acceptCorrection(shareId.current!); editor?.commands.setContent(corr!.html, false); setCorr({ ...corr!, status: "accepted" }); setShowDiff(false); } catch (e) { setMsg((e as Error).message); } }}>Accepter les corrections</button>}
+          {!corrector && me.role === "user" && <button className="primary" onClick={async () => { try { await A.acceptCorrection(shareId.current!); editor?.commands.setContent(corr!.html, { emitUpdate: false }); setCorr({ ...corr!, status: "accepted" }); setShowDiff(false); } catch (e) { setMsg((e as Error).message); } }}>Accepter les corrections</button>}
         </div>
       )}
-      <div className="page">
+      <div className={`page ${empty && !showDiff ? "page-empty" : ""}`} onClick={() => { if (empty && !showDiff) editor?.commands.focus(); }}>
+        {empty && !showDiff && <div className="page-empty-prompt"><b>Ton document est prêt</b><span>Clique ici pour commencer à écrire. Les changements sont enregistrés automatiquement.</span></div>}
         {showDiff && corr ? <div className="diff" dangerouslySetInnerHTML={{ __html: diff }} /> : <EditorContent editor={editor} />}
       </div>
       {versions && (
         <aside className="versions">
-          <div className="bar"><b>Historique</b><span className="grow" /><button onClick={() => { setVersions(null); setPreview(null); }}>✕</button></div>
+          <div className="bar version-panel-title"><div><b>Historique des versions</b><small>Récupérable pendant 3 semaines · sauvegardes compressées</small></div><span className="grow" /><button onClick={() => { setVersions(null); setPreview(null); }}>✕</button></div>
           {!versions.length && <p className="muted">Pas encore de version enregistrée.</p>}
-          {versions.map((v) => <div key={v} className={preview?.v === v ? "on" : ""} onClick={() => pickVersion(v)}>{fmtDate(v)}</div>)}
+          {versions.map((v) => <button type="button" key={v.at} className={`version-entry ${preview?.v === v.at ? "on" : ""}`} onClick={() => void pickVersion(v)}><b>{fmtDate(v.at)}</b><span>{v.by} · {v.role === "admin" ? "enseignant" : "contributeur"}</span><small>{fmtSize(v.size)}</small></button>)}
           {preview && <>
             <iframe sandbox="" srcDoc={preview.html} title="version" />
-            {editable && !corrector && <button className="primary" onClick={() => { editor?.commands.setContent(preview.html, true); setPreview(null); }}>Restaurer cette version</button>}
+            {editable && !corrector && <button className="primary" onClick={() => { editor?.commands.setContent(preview.html, { emitUpdate: true }); setPreview(null); }}>Restaurer cette version</button>}
           </>}
         </aside>
       )}

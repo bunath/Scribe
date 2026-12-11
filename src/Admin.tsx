@@ -11,9 +11,8 @@ export default function Admin() {
   const [codes, setCodes] = useState<Code[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [email, setEmail] = useState("");
-  const [name, setName] = useState("");
   const [msg, setMsg] = useState("");
-  const load = () => { A.adminUsers().then(setUsers); A.rules().then(setRules); };
+  const load = () => { A.adminUsers().then(setUsers); A.rules().then(setRules); A.settings().then((s) => setEmail(s.teacherEmail)); };
   useEffect(load, []);
   const run = (fn: () => Promise<unknown>, ok = "Fait ✓") => fn().then(() => { setMsg(ok); load(); }).catch((e) => setMsg(e.message));
 
@@ -31,8 +30,6 @@ export default function Admin() {
         <div className="row">
           <button disabled={!sel.length} onClick={() => run(async () => setCodes((await A.regenerate(sel)).users), "Nouveaux codes générés")}>Régénérer le code ({sel.length})</button>
           <button onClick={() => confirm("Régénérer le code de TOUTES les personnes ?") && run(async () => setCodes((await A.regenerate([])).users), "Codes générés")}>Tout régénérer</button>
-          <input placeholder="Ajouter une personne" value={name} onChange={(e) => setName(e.target.value)} />
-          <button disabled={!name.trim()} onClick={() => run(async () => { setCodes((await A.addUser(name)).users); setName(""); }, "Personne ajoutée")}>Ajouter</button>
         </div>
         {codes.length > 0 && <div className="codes"><b>Codes (affichés une seule fois) :</b>
           <ul>{codes.map((c) => <li key={c.id}>{c.name} — <code>{c.user}</code> — <code>{c.code}</code></li>)}</ul>
@@ -40,7 +37,7 @@ export default function Admin() {
       </section>
       <section>
         <h3>Dossier partagé principal</h3>
-        <p className="muted">Personne ne peut le modifier, sauf dans les dossiers que tu ouvres ci-dessous (chemin comme « /Ateliers/Radio »).</p>
+        <p className="muted">Au départ, tout le monde peut collaborer dans le tronc commun. Ajoute une règle plus précise pour limiter un sous-dossier à certaines personnes ; elle remplace la règle générale dans ce sous-dossier.</p>
         {rules.map((r, i) => (
           <div className="rule" key={i}>
             <input value={r.path} onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, path: e.target.value } : x)))} />
@@ -57,7 +54,7 @@ export default function Admin() {
         <h3>Notifications</h3>
         <p className="muted">Adresse qui reçoit un mail (Brevo) quand un élève envoie un document.</p>
         <div className="row"><input type="email" placeholder="prof@exemple.fr" value={email} onChange={(e) => setEmail(e.target.value)} />
-          <button onClick={() => run(() => A.settings(email), "Adresse enregistrée")}>Enregistrer</button></div>
+          <button onClick={() => run(() => A.saveSettings(email), "Adresse enregistrée")}>Enregistrer</button></div>
       </section>
     </div>
   );

@@ -5,3 +5,16 @@ src-tauri/gen
 server/data
 server/.env
 *.key
+.tauri/
+.cargo-cache/
+/work/canvas-word/
+/work/openreel-video/
+/work/scribe-video-pending/
+/outputs/
+/docs/assets/
+/docs/startup/
+/docs/tools/
+/public/tools/
+/patches/openreel-scribe.patch
+/scripts/build-video-tools.ps1
+tsconfig.tsbuildinfo

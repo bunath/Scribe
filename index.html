@@ -3,12 +3,27 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
     <title>Martinews Scribe</title>
     <link rel="icon" href="./favicon.svg" />
+    <style>
+      :root{color-scheme:dark;font-family:Inter,Segoe UI,system-ui,sans-serif;background:#10141c;color:#edf2f8}
+      *{box-sizing:border-box}html,body,#root{width:100%;height:100%;margin:0}
+      body{background:radial-gradient(ellipse at 18% 0%,rgba(54,91,157,.2),transparent 42%),#10141c}
+      .preboot{height:100%;display:grid;place-items:center;padding:24px}
+      .preboot-card{width:min(440px,100%);padding:30px;border:1px solid #293345;border-radius:22px;background:linear-gradient(145deg,rgba(31,40,55,.96),rgba(21,27,38,.96));box-shadow:0 28px 90px rgba(0,0,0,.35);animation:preboot-in .35s ease-out both}
+      .preboot-brand{display:flex;align-items:center;gap:12px}.preboot-mark{width:42px;height:42px;display:grid;place-items:center;border:1px solid rgba(103,153,255,.4);border-radius:14px;background:linear-gradient(145deg,#4679ed,#31bfa0);color:white;font-size:19px;font-weight:850;box-shadow:0 8px 26px rgba(66,121,238,.28)}
+      .preboot-brand b{display:block;font-size:16px;letter-spacing:-.02em}.preboot-brand small{display:block;margin-top:3px;color:#8e9db3;font-size:10px;font-weight:750;letter-spacing:.14em}
+      .preboot-line{height:3px;margin-top:27px;overflow:hidden;border-radius:9px;background:#283246}.preboot-line i{display:block;width:35%;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4c87ff,#41d1a5);animation:preboot-progress 1.25s ease-in-out infinite}
+      .preboot-caption{margin-top:13px;color:#9eabc0;font-size:12px}
+      @keyframes preboot-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}@keyframes preboot-progress{from{transform:translateX(-120%)}to{transform:translateX(360%)}}
+      @media(prefers-reduced-motion:reduce){.preboot-card{animation:none}.preboot-line i{animation:none;width:45%}}
+    </style>
     <script src="./config.js"></script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div class="preboot" role="status" aria-live="polite"><div class="preboot-card"><div class="preboot-brand"><span class="preboot-mark">S</span><span><b>Martinews Scribe</b><small>ESPACE DE TRAVAIL</small></span></div><div class="preboot-line"><i></i></div><div class="preboot-caption">Préparation de votre espace…</div></div></div></div>
+    <script>performance.mark("scribe:preboot-ready");requestAnimationFrame(()=>requestAnimationFrame(()=>performance.mark("scribe:preboot-painted")));</script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

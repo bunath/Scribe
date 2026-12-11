@@ -1,80 +1,215 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import mammoth from "mammoth";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FileText, Film, Folder, FolderPlus, Image as ImageIcon, LoaderCircle, MoreHorizontal, Music2, Plus, Search, Send, Share2, Trash2, Upload, X } from "lucide-react";
 import { A, type Entry, type Me } from "./api";
 import type { Open } from "./App";
 import ShareDialog from "./ShareDialog";
-import { docTitle, ext, fmtDate, fmtSize, isDoc, join, parent } from "./util";
+import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, join, parent } from "./util";
+import { createBlankWordDocument, importDocxToWordDocument } from "./word-document";
+
+type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
+type CreateKind = "document" | "folder" | null;
+
+const safeName = (name: string) => name.trim().replace(/[\\/]/g, "-").replace(/^\.+/, "").replace(/[<>:"|?*]/g, "-");
+const prettyName = (name: string) => docTitle(name);
+function FileIcon({ entry }: { entry: Entry }) {
+  if (entry.type === "dir") return <span className="file-icon folder"><Folder size={19} /></span>;
+  const e = ext(entry.name);
+  if (isDoc(entry.name) || isWordDoc(entry.name)) return <span className="file-icon text"><FileText size={19} /></span>;
+  if (isVideoProject(entry.name) || ["mp4", "webm", "mov", "m4v", "avi", "mkv"].includes(e)) return <span className="file-icon video"><Film size={19} /></span>;
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].includes(e)) return <span className="file-icon image"><ImageIcon size={19} /></span>;
+  if (["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus"].includes(e)) return <span className="file-icon audio"><Music2 size={19} /></span>;
+  return <span className="file-icon text"><FileText size={19} /></span>;
+}
 
 export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "shared"; onOpen: (o: Open) => void }) {
   const [dir, setDir] = useState("");
   const [list, setList] = useState<Entry[]>([]);
   const [canWrite, setCanWrite] = useState(false);
   const [err, setErr] = useState("");
+  const [notice, setNotice] = useState("");
   const [sharing, setSharing] = useState<string | null>(null);
   const [drag, setDrag] = useState(false);
+  const [query, setQuery] = useState("");
+  const [createKind, setCreateKind] = useState<CreateKind>(null);
+  const [createName, setCreateName] = useState("");
+  const [progress, setProgress] = useState<ImportProgress | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
+  const uploadAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    folderInput.current?.setAttribute("webkitdirectory", "");
+    folderInput.current?.setAttribute("directory", "");
+  }, []);
 
   const refresh = useCallback(async () => {
     try { const r = await A.ls({ scope, path: dir }); setList(r.entries); setCanWrite(r.canWrite); setErr(""); }
     catch (e) { setErr((e as Error).message); }
   }, [scope, dir]);
-  useEffect(() => { refresh(); }, [refresh]);
-  const run = (fn: () => Promise<unknown>) => fn().then(refresh).catch((e) => setErr((e as Error).message));
+  useEffect(() => { void refresh(); }, [refresh]);
+  const run = (fn: () => Promise<unknown>) => fn().then(() => { setNotice(""); return refresh(); }).catch((e) => setErr((e as Error).message));
 
-  const upload = (files: FileList | File[]) => run(async () => {
-    for (const f of Array.from(files)) {
-      const e = ext(f.name);
-      if (e === "docx") { // Word → document Scribe
-        const { value } = await mammoth.convertToHtml({ arrayBuffer: await f.arrayBuffer() });
-        await A.write({ scope, path: join(dir, f.name.replace(/\.docx$/i, "") + ".doc.html") }, value);
-      } else if (["html", "htm"].includes(e) || (e === "txt" && f.size < 2e6)) {
-        const t = await f.text();
-        const html = e === "txt" ? t.split(/\n+/).map((l) => `<p>${l.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</p>`).join("") : t.replace(/^[\s\S]*?<body[^>]*>|<\/body>[\s\S]*$/gi, "");
-        await A.write({ scope, path: join(dir, f.name.replace(/\.[^.]+$/, "") + ".doc.html") }, html);
-      } else await A.write({ scope, path: join(dir, f.name) }, f); // n'importe quel autre fichier
+  const upload = async (files: FileList | File[]) => {
+    const selected = Array.from(files);
+    if (!selected.length) return;
+    if (uploadAbort.current) { setNotice("Un import est déjà en cours. Termine-le ou mets-le en pause avant d’en démarrer un autre."); return; }
+    const totalBytes = selected.reduce((total, file) => total + file.size, 0);
+    const gib = 1024 ** 3;
+    if (totalBytes >= 10 * gib && !confirm(`Tu vas importer ${selected.length} fichier${selected.length > 1 ? "s" : ""} (${fmtSize(totalBytes)}). L’envoi se fera fichier par fichier, par morceaux de 8 Mo, avec reprise possible après une coupure. Continuer ?`)) return;
+    setErr(""); setNotice("");
+    const controller = new AbortController(); uploadAbort.current = controller;
+    let completedBytes = 0, succeeded = 0, paused = false;
+    const failures: string[] = [];
+    const conversionLimit = 20 * 1024 * 1024;
+    for (let index = 0; index < selected.length; index++) {
+      const f = selected[index];
+      if (controller.signal.aborted) { paused = true; break; }
+      const relative = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+      const segments = relative.split(/[\\/]+/).filter(Boolean).map(safeName).filter(Boolean);
+      const original = segments.pop() || safeName(f.name) || `fichier-${Date.now()}`;
+      const relativePath = [...segments, original].join("/");
+      const e = ext(original);
+      let path = join(dir, relativePath);
+      let source: File = f;
+      let phase = "Envoi par morceaux";
+      const setFileProgress = (pct: number | null, label = phase) => setProgress({ index, total: selected.length, name: relativePath, phase: label, percent: pct, bytesDone: Math.min(totalBytes, completedBytes + f.size * (pct || 0) / 100), totalBytes });
+      try {
+        if (e === "docx" && f.size <= conversionLimit) {
+          setFileProgress(null, "Conversion du document Word…");
+          const wordData = await importDocxToWordDocument(f);
+          path = join(dir, `${[...segments, original.replace(/\.docx$/i, "")].join("/")}.word.json`);
+          source = new File([wordData], `${original}.json`, { type: "application/json", lastModified: f.lastModified });
+          phase = "Enregistrement du document Word";
+        } else if ((["html", "htm"].includes(e) || e === "txt") && f.size <= conversionLimit) {
+          setFileProgress(null, "Lecture du texte…");
+          const text = await f.text();
+          const html = e === "txt" ? text.split(/\r?\n+/).map((line) => `<p>${esc(line)}</p>`).join("") : text.replace(/^[\s\S]*?<body[^>]*>|<\/body>[\s\S]*$/gi, "");
+          path = join(dir, `${[...segments, original.replace(/\.[^.]+$/, "")].join("/")}.doc.html`);
+          source = new File([html], `${original}.html`, { type: "text/html", lastModified: f.lastModified });
+          phase = "Enregistrement du document";
+        } else if (e === "docx" && f.size > conversionLimit) {
+          phase = "Document volumineux : conservation du format DOCX";
+        }
+        setFileProgress(0);
+        await A.uploadFile({ scope, path }, source, (percent) => setFileProgress(percent), controller.signal);
+        succeeded++;
+      } catch (e) {
+        if (controller.signal.aborted) { paused = true; break; }
+        failures.push(`${relativePath} : ${(e as Error).message}`);
+      } finally {
+        if (!paused) completedBytes += f.size;
+      }
+      if (paused) break;
     }
-  });
+    uploadAbort.current = null;
+    await refresh();
+    if (paused) {
+      setProgress((p) => p ? { ...p, error: "Import mis en pause. Sélectionne à nouveau ce dossier ou ces fichiers pour reprendre au dernier morceau confirmé.", phase: "En pause" } : null);
+      setNotice("Import en pause. Les morceaux déjà reçus sont conservés pour une reprise.");
+    } else {
+      const remaining = selected.length - succeeded - failures.length;
+      if (succeeded) setNotice(`${succeeded} fichier${succeeded > 1 ? "s" : ""} importé${succeeded > 1 ? "s" : ""} ✓${remaining ? ` · ${remaining} non commencé(s)` : ""}`);
+      if (failures.length) setErr(`Import incomplet : ${failures.slice(0, 3).join(" · ")}${failures.length > 3 ? ` · et ${failures.length - 3} autre(s)` : ""}`);
+      setProgress((p) => p ? { ...p, phase: failures.length ? "Import terminé avec des erreurs" : "Import terminé", percent: p.error ? p.percent : 100, bytesDone: completedBytes } : null);
+      window.setTimeout(() => setProgress(null), 8000);
+    }
+  };
 
+  const create = async () => {
+    const name = safeName(createName);
+    if (!name) { setErr("Choisis un nom valide."); return; }
+    const path = createKind === "folder" ? join(dir, name) : join(dir, `${name}.word.json`);
+    await run(async () => {
+      if (createKind === "folder") await A.mkdir({ scope, path });
+      else await A.write({ scope, path }, await createBlankWordDocument());
+      setCreateKind(null); setCreateName("");
+      onOpen({ loc: { scope, path }, name: path.split("/").pop()!, canWrite });
+    });
+  };
+
+  const sendCorrection = async (path: string) => {
+    try {
+      const previous = (await A.shares()).outgoing.find((s) => s.path === path);
+      await A.share(path, previous?.with || [], true, previous?.mode || "view");
+      setNotice("Document envoyé à l’enseignant pour correction ✓");
+      await refresh();
+    } catch (e) { setErr((e as Error).message); }
+  };
+
+  const filtered = useMemo(() => list.filter((e) => e.name.toLocaleLowerCase("fr").includes(query.toLocaleLowerCase("fr"))), [list, query]);
   const crumbs = dir ? dir.split("/") : [];
-  return (
-    <div className={`files ${drag ? "drag" : ""}`}
-      onDragOver={(e) => { if (canWrite) { e.preventDefault(); setDrag(true); } }} onDragLeave={() => setDrag(false)}
-      onDrop={(e) => { e.preventDefault(); setDrag(false); if (canWrite) upload(e.dataTransfer.files); }}>
-      <div className="bar">
-        <span className="crumbs"><a onClick={() => setDir("")}>{scope === "shared" ? "Dossier partagé" : "Mon espace"}</a>
-          {crumbs.map((c, i) => <span key={i}> / <a onClick={() => setDir(crumbs.slice(0, i + 1).join("/"))}>{c}</a></span>)}</span>
-        <span className="grow" />
-        {canWrite && <>
-          <button onClick={() => { const n = prompt("Nom du document ?"); if (n) run(async () => { await A.write({ scope, path: join(dir, `${n}.doc.html`) }, "<p></p>"); onOpen({ loc: { scope, path: join(dir, `${n}.doc.html`) }, name: `${n}.doc.html`, canWrite }); }); }}>+ Document</button>
-          <button onClick={() => { const n = prompt("Nom du dossier ?"); if (n) run(() => A.mkdir({ scope, path: join(dir, n) })); }}>+ Dossier</button>
-          <button onClick={() => input.current?.click()}>Importer</button>
-          <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && upload(e.target.files).then(() => (e.target.value = ""))} />
-        </>}
+  const place = scope === "shared" ? "Tronc commun" : "Mon espace personnel";
+  const overallProgress = progress?.totalBytes ? Math.min(100, Math.round(progress.bytesDone / progress.totalBytes * 100)) : progress?.percent || 0;
+  const subtitle = scope === "shared"
+    ? "Espace commun de la feuille d’appel · les droits dépendent des réglages de l’enseignant."
+    : "Tes fichiers restent privés tant que tu ne les partages pas.";
+
+  return <div className={`workspace ${drag ? "drag" : ""}`} onDragOver={(e) => { if (canWrite) { e.preventDefault(); setDrag(true); } }} onDragLeave={() => setDrag(false)} onDrop={(e) => { e.preventDefault(); setDrag(false); if (canWrite) void upload(e.dataTransfer.files); }}>
+    <section className="workspace-main">
+      <div className="workspace-heading">
+        <div><div className="eyebrow">{me.sheetName} <span>›</span> {place}</div><h1>{place}</h1><p>{subtitle}</p></div>
+        <div className="workspace-actions">
+          {canWrite && <button onClick={() => { setCreateKind("folder"); setCreateName(""); }}><FolderPlus size={16} /> Nouveau dossier</button>}
+          {canWrite && <button onClick={() => folderInput.current?.click()}><Folder size={16} /> Importer un dossier</button>}
+          {canWrite && <button onClick={() => input.current?.click()}><Upload size={16} /> Importer</button>}
+          {canWrite && <button className="primary" onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={17} /> Créer</button>}
+          <input ref={input} type="file" multiple hidden onChange={(e) => { if (e.target.files) void upload(e.target.files).then(() => { e.target.value = ""; }); }} />
+          <input ref={folderInput} type="file" multiple hidden onChange={(e) => { if (e.target.files) void upload(e.target.files).then(() => { e.target.value = ""; }); }} />
+        </div>
       </div>
-      {!canWrite && scope === "shared" && <p className="muted">Lecture seule{me.role === "user" ? " (sauf dossiers ouverts par l'enseignant)." : "."}</p>}
-      {err && <p className="err">{err}</p>}
-      <table>
-        <tbody>
-          {dir && <tr onClick={() => setDir(parent(dir))}><td colSpan={4}>📁 ..</td></tr>}
-          {list.map((e) => {
-            const p = join(dir, e.name);
-            return (
-              <tr key={e.name} onClick={() => e.type === "dir" ? setDir(p) : onOpen({ loc: { scope, path: p }, name: e.name, canWrite })}>
-                <td>{e.type === "dir" ? "📁" : isDoc(e.name) ? "📝" : "📄"} {e.type === "file" && isDoc(e.name) ? docTitle(e.name) : e.name}</td>
-                <td className="muted">{e.type === "file" ? fmtSize(e.size) : ""}</td>
-                <td className="muted">{fmtDate(e.mtime)}</td>
-                <td className="acts" onClick={(ev) => ev.stopPropagation()}>
-                  {scope === "me" && e.type === "file" && isDoc(e.name) && <button onClick={() => setSharing(p)}>Partager</button>}
-                  {canWrite && <button onClick={() => { const n = prompt("Nouveau nom / chemin ?", p); if (n && n !== p) run(() => A.move({ scope, path: p }, n)); }}>Renommer</button>}
-                  {canWrite && <button className="danger" onClick={() => confirm(`Supprimer « ${e.name} » ?`) && run(() => A.del({ scope, path: p }))}>Supprimer</button>}
-                </td>
-              </tr>
-            );
-          })}
-          {!list.length && <tr><td colSpan={4} className="muted">Dossier vide{canWrite ? " — crée un document ou glisse des fichiers ici." : "."}</td></tr>}
-        </tbody>
-      </table>
+      <div className="workspace-location">
+        <div className="breadcrumbs"><button onClick={() => setDir("")}>{scope === "shared" ? "Tronc commun" : "Mon espace"}</button>
+          {crumbs.map((c, i) => <span key={i}><span className="crumb-sep">/</span><button onClick={() => setDir(crumbs.slice(0, i + 1).join("/"))}>{c}</button></span>)}</div>
+        <label className="search-box"><Search size={16} /><input aria-label="Rechercher dans ce dossier" placeholder="Rechercher dans ce dossier…" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+      </div>
+      {progress && <div className={`upload-progress ${progress.error ? "has-error" : ""}`}>
+        <div className="upload-progress-icon">{progress.error ? <X size={17} /> : progress.percent === null ? <LoaderCircle className="spin" size={17} /> : <Upload size={17} />}</div>
+        <div className="upload-progress-body"><div><b>{progress.error || progress.name}</b><span>{progress.phase} · {progress.index + 1}/{progress.total}</span></div><div className="progress-track"><i className={progress.percent === null ? "indeterminate" : ""} style={progress.percent === null ? undefined : { width: `${overallProgress}%` }} /></div></div>
+        <span className="progress-percent">{progress.percent === null ? "…" : `${overallProgress}%`}<small>{fmtSize(progress.bytesDone)} / {fmtSize(progress.totalBytes)}</small></span>
+        {uploadAbort.current ? <button className="pause-upload" onClick={() => uploadAbort.current?.abort()}>Mettre en pause</button> : <button aria-label="Fermer l’avancement" onClick={() => setProgress(null)}><X size={16} /></button>}
+      </div>}
+      {err && <div className="workspace-alert error">{err}<button onClick={() => setErr("")}><X size={15} /></button></div>}
+      {notice && <div className="workspace-alert success">{notice}<button onClick={() => setNotice("")}><X size={15} /></button></div>}
+      <div className="file-list-head"><div><b>Fichiers et dossiers</b><span>{filtered.length} élément{filtered.length !== 1 ? "s" : ""}</span></div><span className="muted">{canWrite ? "Modification autorisée" : "Lecture seule"}</span></div>
+      <div className="file-list-columns" aria-hidden="true"><div><span>Nom</span><span>Taille</span><span>Modifié</span><span /></div><span>Actions</span></div>
+      <div className="file-list">
+        {dir && <div className="file-row-wrap parent-row-wrap"><button className="file-row parent-row" onClick={() => setDir(parent(dir))}><span className="file-name"><span className="file-icon folder"><Folder size={19} /></span><b>Dossier parent</b></span><span className="muted">—</span><span className="muted">Revenir</span><span className="row-chevron">‹</span></button><div className="file-row-actions" aria-hidden="true" /></div>}
+        {filtered.map((entry) => {
+          const path = join(dir, entry.name);
+          const openable = entry.type === "file";
+          const documentFile = isDoc(entry.name) || isWordDoc(entry.name);
+          const shareable = scope === "me" && entry.type === "file" && (documentFile || isVideoProject(entry.name));
+          return <div key={entry.name} className="file-row-wrap">
+            <button className="file-row" onClick={() => entry.type === "dir" ? setDir(path) : onOpen({ loc: { scope, path }, name: entry.name, canWrite })}>
+              <span className="file-name"><FileIcon entry={entry} /><span><b>{prettyName(entry.name)}</b><small>{entry.type === "dir" ? "Dossier" : ext(entry.name).toUpperCase()}</small></span></span>
+              <span className="muted">{entry.type === "file" ? fmtSize(entry.size) : "—"}</span>
+              <span className="muted">{fmtDate(entry.mtime)}</span><span className="row-chevron">›</span>
+            </button>
+            <div className="file-row-actions" onClick={(e) => e.stopPropagation()}>
+              {documentFile && me.role === "user" && scope === "me" && <button className="send-correction" title="Envoyer à l’enseignant pour correction" aria-label={`Envoyer ${prettyName(entry.name)} à l’enseignant pour correction`} onClick={() => void sendCorrection(path)}><Send size={15} /><span>Envoyer à correction</span></button>}
+              {(shareable || canWrite) && <details className="file-action-menu">
+                <summary aria-label={`Actions pour ${prettyName(entry.name)}`} title="Autres actions"><MoreHorizontal size={19} /></summary>
+                <div className="file-action-popover">
+                  {shareable && <button onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); setSharing(path); }}><Share2 size={15} />Partager</button>}
+                  {canWrite && <button onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); const n = prompt("Nouveau nom ou chemin", path); if (n && n !== path) void run(() => A.move({ scope, path }, n)); }}>↗ Renommer</button>}
+                  {canWrite && <button className="delete-action" onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); if (confirm(`Supprimer « ${entry.name} » ?`)) void run(() => A.del({ scope, path })); }}><Trash2 size={15} />Supprimer</button>}
+                </div>
+              </details>}
+            </div>
+          </div>;
+        })}
+        {!filtered.length && <div className="empty-files"><div className="empty-illustration"><Folder size={30} /></div><b>{query ? "Aucun résultat" : "Ce dossier est encore vide"}</b><p>{query ? "Essaie un autre nom de fichier." : canWrite ? "Ajoute des fichiers ou crée un document pour commencer." : "Les éléments ajoutés au tronc commun apparaîtront ici."}</p>{canWrite && !query && <div><button onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={16} /> Créer un document</button><button onClick={() => input.current?.click()}><Upload size={16} /> Importer des fichiers</button><button onClick={() => folderInput.current?.click()}><Folder size={16} /> Importer un dossier</button></div>}</div>}
+      </div>
+      {!canWrite && scope === "shared" && <p className="workspace-footnote">Cet emplacement est en lecture seule. L’enseignant peut ouvrir l’écriture sur des dossiers précis.</p>}
       {sharing && <ShareDialog path={sharing} onClose={() => setSharing(null)} />}
-    </div>
-  );
+      {createKind && <div className="modal" onClick={() => setCreateKind(null)}><div className="box create-box" onClick={(e) => e.stopPropagation()}>
+        <div className="create-modal-heading"><div className="create-modal-icon">{createKind === "folder" ? <FolderPlus size={21} /> : <Plus size={21} />}</div><div><h2>{createKind === "folder" ? "Créer un dossier" : "Nouveau document"}</h2><p>{createKind === "folder" ? "Range tes fichiers dans un dossier." : "Le document sera ouvert dans WordScribe."}</p></div><button aria-label="Fermer" onClick={() => setCreateKind(null)}><X size={17} /></button></div>
+        <label className="create-name-label">Nom<input autoFocus value={createName} placeholder={createKind === "folder" ? "Ex. recherches" : "Ex. Article sur le climat"} onChange={(e) => setCreateName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void create(); }} /></label>
+        {createKind === "document" && <div className="doc-type-options">
+          <div className="doc-type-option selected"><span className="type-option-icon text"><FileText size={22} /></span><span><b>Document WordScribe</b><small>DOCX importable · enregistrement automatique · historique et corrections</small></span><span className="type-radio" /></div>
+        </div>}
+        <div className="create-modal-actions"><button onClick={() => setCreateKind(null)}>Annuler</button><button className="primary" disabled={!createName.trim()} onClick={() => void create()}>{createKind === "folder" ? "Créer le dossier" : "Créer et ouvrir"}</button></div>
+      </div></div>}
+    </section>
+  </div>;
 }

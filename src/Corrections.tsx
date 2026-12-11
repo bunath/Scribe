@@ -12,7 +12,7 @@ export default function Corrections({ onOpen }: { onOpen: (o: Open) => void }) {
       <h3>Documents à corriger</h3>
       <table><tbody>
         {s.map((x) => (
-          <tr key={x.id} onClick={() => onOpen({ loc: { share: x.id }, name: x.name + ".doc.html", canWrite: true })}>
+          <tr key={x.id} onClick={() => onOpen({ loc: { share: x.id }, name: x.path.endsWith(".word.json") ? x.path.split("/").pop()! : x.name + ".doc.html", canWrite: true })}>
             <td>📝 {x.name}</td><td className="muted">{x.ownerName}</td><td className="muted">{fmtDate(x.createdAt)}</td>
             <td>{x.correction ? (x.correction.status === "accepted" ? "✓ corrections acceptées" : "corrigé — en attente de l'élève") : "à corriger"}</td></tr>))}
         {!s.length && <tr><td className="muted">Aucun document reçu.</td></tr>}

@@ -1,0 +1,5 @@
+Splash video: latent-spaces/brag (https://github.com/latent-spaces/brag)
+Original hosted asset: https://latent-spaces.github.io/brag/assets/brag-about-brag.mp4
+Poster: https://latent-spaces.github.io/brag/assets/hero-poster.jpg
+Upstream credits: music by ende.app, “Happy Beats / Business Moves” (CC BY 4.0); sound effects by Kenney.
+The splash video and poster are bundled locally so the application does not wait for GitHub at startup.

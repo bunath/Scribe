@@ -1,7 +1,9 @@
 import { diffWords } from "diff";
 
 export const isDoc = (n: string) => n.endsWith(".doc.html");
-export const docTitle = (n: string) => n.replace(/\.doc\.html$/, "");
+export const isWordDoc = (n: string) => n.endsWith(".word.json");
+export const isVideoProject = (n: string) => /\.(?:video\.json|videoscribe)$/i.test(n);
+export const docTitle = (n: string) => n.replace(/\.(?:doc\.html|word\.json|sheet\.json|video\.json|videoscribe|slides\.json|canvas\.json)$/i, "");
 export const ext = (n: string) => n.split(".").pop()!.toLowerCase();
 export const join = (a: string, b: string) => (a ? `${a}/${b}` : b);
 export const parent = (p: string) => p.split("/").slice(0, -1).join("/");

@@ -14,19 +14,19 @@ const comicNeueFontUrl = (file: string) => {
   return new URL(`fonts/comic-neue/${file}`, base).toString();
 };
 
-const wordCanvasFonts = () => ({
-  fonts: [{
-    family: "Comic Neue",
-    label: "Comic Sans",
-    faces: {
-      regular: comicNeueFontUrl("ComicNeue-Regular.ttf"),
-      bold: comicNeueFontUrl("ComicNeue-Bold.ttf"),
-      italic: comicNeueFontUrl("ComicNeue-Italic.ttf"),
-      boldItalic: comicNeueFontUrl("ComicNeue-BoldItalic.ttf"),
-    },
-    sizing: { ascent: 0.9, descent: 0.25 },
-  }],
-});
+const wordCanvasFonts = () => {
+  const faces = {
+    regular: comicNeueFontUrl("ComicNeue-Regular.ttf"),
+    bold: comicNeueFontUrl("ComicNeue-Bold.ttf"),
+    italic: comicNeueFontUrl("ComicNeue-Italic.ttf"),
+    boldItalic: comicNeueFontUrl("ComicNeue-BoldItalic.ttf"),
+  };
+  return { fonts: [
+    { family: "Comic Sans MS", label: "Comic Sans", faces, sizing: { ascent: 0.9, descent: 0.25 } },
+    // Keep documents made before the default-font change rendering correctly.
+    { family: "Comic Neue", label: "Comic Neue · ancien document", faces, sizing: { ascent: 0.9, descent: 0.25 } },
+  ] };
+};
 
 function documentWords(serialized: string) {
   try {
@@ -58,7 +58,7 @@ function WordPreview({ serialized, label }: { serialized: string; label: string 
         container: host.current,
         readonly: true,
         fonts: wordCanvasFonts(),
-        overrideDefaultStyles: { fontFamily: "Comic Neue", fontSizePx: 16 },
+        overrideDefaultStyles: { fontFamily: "Comic Sans MS", fontSizePx: 16 },
         view: { toolbar: false, outline: false, statusBar: false, verticalRuler: false },
       });
       const instance = editor;
@@ -153,7 +153,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
           container: host.current,
           readonly: !editable,
           fonts: wordCanvasFonts(),
-          overrideDefaultStyles: { fontFamily: "Comic Neue", fontSizePx: 16 },
+          overrideDefaultStyles: { fontFamily: "Comic Sans MS", fontSizePx: 16 },
           onLoadProgress: (progress) => { if (active) setLoadProgress(Math.round(progress.percent * 100)); },
           view: { toolbar: true, outline: true, statusBar: true, exportPdf: true, exportDocx: true },
         });

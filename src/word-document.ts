@@ -1,6 +1,6 @@
 export async function createBlankWordDocument(): Promise<string> {
   const { DocumentBuilder } = await import("@forevka/wordcanvas/builder");
-  return JSON.stringify(DocumentBuilder.create().paragraph("", { fontFamily: "Comic Neue" }).build());
+  return JSON.stringify(DocumentBuilder.create().paragraph("", { fontFamily: "Comic Sans MS" }).build());
 }
 
 /** Importe un vrai DOCX dans le modèle de document WordScribe. */

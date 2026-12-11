@@ -3,8 +3,8 @@ import { FileText, Film, Folder, FolderPlus, HardDrive, Image as ImageIcon, Load
 import { A, type Entry, type Me } from "./api";
 import type { Open } from "./App";
 import ShareDialog from "./ShareDialog";
-import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, join, parent } from "./util";
-import { createBlankWordDocument, importDocxToWordDocument } from "./word-document";
+import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, isWordDocument, join, parent } from "./util";
+import { createBlankWordDocument, importHtmlToWordDocument, wordDocumentToDocx } from "./word-document";
 import { beginTransfer, clearTransfer, getTransferSnapshot, markTransfer, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
 import { filesFromSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
 
@@ -16,7 +16,7 @@ const prettyName = (name: string) => docTitle(name);
 function FileIcon({ entry }: { entry: Entry }) {
   if (entry.type === "dir") return <span className="file-icon folder"><Folder size={19} /></span>;
   const e = ext(entry.name);
-  if (isDoc(entry.name) || isWordDoc(entry.name)) return <span className="file-icon text"><FileText size={19} /></span>;
+  if (isDoc(entry.name) || isWordDocument(entry.name)) return <span className="file-icon text"><FileText size={19} /></span>;
   if (isVideoProject(entry.name) || ["mp4", "webm", "mov", "m4v", "avi", "mkv"].includes(e)) return <span className="file-icon video"><Film size={19} /></span>;
   if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].includes(e)) return <span className="file-icon image"><ImageIcon size={19} /></span>;
   if (["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus"].includes(e)) return <span className="file-icon audio"><Music2 size={19} /></span>;
@@ -71,6 +71,28 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   }, [scope, dir]);
   useEffect(() => { void refresh(); }, [refresh]);
   const run = (fn: () => Promise<unknown>) => fn().then(() => { setNotice(""); setFolderSizes({}); return refresh(); }).catch((e) => setErr((e as Error).message));
+  const openEntry = async (entry: Entry, path: string) => {
+    if (entry.type === "dir") { setDir(path); return; }
+    if (!isDoc(entry.name) && !isWordDoc(entry.name)) { onOpen({ loc: { scope, path }, name: entry.name, canWrite }); return; }
+    if (!canWrite) { setErr("Cet ancien document n’est pas modifiable ici. Demande à son propriétaire de le convertir dans WordScribe."); return; }
+    try {
+      setErr(""); setNotice("Conversion vers le document de travail DOCX…");
+      const source = await A.read({ scope, path });
+      const model = isDoc(entry.name) ? await importHtmlToWordDocument(source) : source;
+      const docx = await wordDocumentToDocx(model);
+      const wordPath = path.replace(/\.doc\.html$/i, ".docx").replace(/\.word\.json$/i, ".docx");
+      const targetName = wordPath.split("/").pop() || "document.docx";
+      const siblings = await A.ls({ scope, path: parent(path) });
+      if (siblings.entries.some((item) => item.name === targetName)) {
+        if (isWordDoc(entry.name)) { onOpen({ loc: { scope, path: wordPath }, name: targetName, canWrite }); return; }
+        throw new Error("Un document DOCX du même nom existe déjà. Renomme-le avant de convertir cet ancien fichier.");
+      }
+      await A.write({ scope, path: wordPath }, docx, true);
+      await refresh();
+      setNotice("Document converti en DOCX. Le fichier d’origine est conservé comme sauvegarde.");
+      onOpen({ loc: { scope, path: wordPath }, name: targetName, canWrite });
+    } catch (e) { setNotice(""); setErr((e as Error).message); }
+  };
   const calculateFolderSize = async (path: string) => {
     const key = `${scope}:${path}`;
     setFolderSizeLoading((current) => ({ ...current, [key]: true }));
@@ -109,21 +131,15 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         setProgress(next); updateTransfer(next);
       };
       try {
-        if (e === "docx" && f.size <= conversionLimit) {
-          setFileProgress(null, "Conversion du document Word…");
-          const wordData = await importDocxToWordDocument(f);
-          path = join(dir, `${[...segments, original.replace(/\.docx$/i, "")].join("/")}.word.json`);
-          source = new File([wordData], `${original}.json`, { type: "application/json", lastModified: f.lastModified });
-          phase = "Enregistrement du document Word";
-        } else if ((["html", "htm"].includes(e) || e === "txt") && f.size <= conversionLimit) {
+        if ((["html", "htm"].includes(e) || e === "txt") && f.size <= conversionLimit) {
           setFileProgress(null, "Lecture du texte…");
           const text = await f.text();
           const html = e === "txt" ? text.split(/\r?\n+/).map((line) => `<p>${esc(line)}</p>`).join("") : text.replace(/^[\s\S]*?<body[^>]*>|<\/body>[\s\S]*$/gi, "");
-          path = join(dir, `${[...segments, original.replace(/\.[^.]+$/, "")].join("/")}.doc.html`);
-          source = new File([html], `${original}.html`, { type: "text/html", lastModified: f.lastModified });
-          phase = "Enregistrement du document";
-        } else if (e === "docx" && f.size > conversionLimit) {
-          phase = "Document volumineux : conservation du format DOCX";
+          const wordData = await importHtmlToWordDocument(html);
+          const docx = await wordDocumentToDocx(wordData);
+          path = join(dir, `${[...segments, original.replace(/\.[^.]+$/, "")].join("/")}.docx`);
+          source = new File([docx], original.replace(/\.[^.]+$/, ".docx"), { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", lastModified: f.lastModified });
+          phase = "Enregistrement du document DOCX";
         }
         setFileProgress(0);
         await A.uploadFile({ scope, path }, source, (percent) => setFileProgress(percent), controller.signal);
@@ -204,10 +220,10 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const create = async () => {
     const name = safeName(createName);
     if (!name) { setErr("Choisis un nom valide."); return; }
-    const path = createKind === "folder" ? join(dir, name) : join(dir, `${name}.word.json`);
+    const path = createKind === "folder" ? join(dir, name) : join(dir, `${name}.docx`);
     await run(async () => {
       if (createKind === "folder") await A.mkdir({ scope, path });
-      else await A.write({ scope, path }, await createBlankWordDocument());
+      else await A.write({ scope, path }, await wordDocumentToDocx(await createBlankWordDocument()));
       setCreateKind(null); setCreateName("");
       onOpen({ loc: { scope, path }, name: path.split("/").pop()!, canWrite });
     });
@@ -267,17 +283,17 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
           const sizeKey = `${scope}:${path}`;
           const folderSize = folderSizes[sizeKey];
           const openable = entry.type === "file";
-          const documentFile = isDoc(entry.name) || isWordDoc(entry.name);
+          const documentFile = isDoc(entry.name) || isWordDocument(entry.name);
           const shareable = scope === "me" && entry.type === "file" && (documentFile || isVideoProject(entry.name));
           return <div key={entry.name} className="file-row-wrap">
-            <button className="file-row" onClick={() => entry.type === "dir" ? setDir(path) : onOpen({ loc: { scope, path }, name: entry.name, canWrite })}>
-              <span className="file-name"><FileIcon entry={entry} /><span><b>{prettyName(entry.name)}</b><small>{entry.type === "dir" ? "Dossier" : ext(entry.name).toUpperCase()}</small></span></span>
+            <button className="file-row" onClick={() => void openEntry(entry, path)}>
+              <span className="file-name"><FileIcon entry={entry} /><span><b>{prettyName(entry.name)}</b><small>{entry.type === "dir" ? "Dossier" : isWordDocument(entry.name) ? "WordScribe · DOCX éditable" : ext(entry.name).toUpperCase()}</small></span></span>
               <span className="muted file-size-value">{entry.type === "file" ? fmtSize(entry.size || 0) : folderSize ? <>{fmtSize(folderSize.size)}<small>{folderSize.files} fichier{folderSize.files === 1 ? "" : "s"}</small></> : folderSizeLoading[sizeKey] ? "Calcul…" : "—"}</span>
               <span className="muted">{fmtDate(entry.mtime)}</span><span className="row-chevron">›</span>
             </button>
             <div className="file-row-actions" onClick={(e) => e.stopPropagation()}>
               {entry.type === "dir" && <button className="folder-size-action" disabled={folderSizeLoading[sizeKey]} title={folderSize ? "Recalculer la taille du dossier" : "Calculer la taille du dossier"} aria-label={`${folderSize ? "Recalculer" : "Calculer"} la taille de ${prettyName(entry.name)}`} onClick={() => void calculateFolderSize(path)}><HardDrive size={16} /></button>}
-              {documentFile && me.role === "user" && scope === "me" && <button className="send-correction" title="Envoyer à l’enseignant pour correction" aria-label={`Envoyer ${prettyName(entry.name)} à l’enseignant pour correction`} onClick={() => void sendCorrection(path)}><Send size={15} /><span>Envoyer à correction</span></button>}
+              {isWordDocument(entry.name) && me.role === "user" && scope === "me" && <button className="send-correction" title="Envoyer à l’enseignant pour correction" aria-label={`Envoyer ${prettyName(entry.name)} à l’enseignant pour correction`} onClick={() => void sendCorrection(path)}><Send size={15} /><span>Envoyer à correction</span></button>}
               {(shareable || canWrite) && <details className="file-action-menu">
                 <summary aria-label={`Actions pour ${prettyName(entry.name)}`} title="Autres actions"><MoreHorizontal size={19} /></summary>
                 <div className="file-action-popover">

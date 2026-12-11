@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { A } from "./api";
-import { isDoc, isWordDoc } from "./util";
+import { isWordDocument } from "./util";
 
 export default function ShareDialog({ path, onClose }: { path: string; onClose: () => void }) {
   const [users, setUsers] = useState<{ id: string; name: string }[]>([]);
@@ -8,8 +8,8 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
   const [teacher, setTeacher] = useState(false);
   const [mode, setMode] = useState<"view" | "edit">("view");
   const [err, setErr] = useState("");
-  const canEdit = isDoc(path) || isWordDoc(path);
-  const canCorrect = isDoc(path) || isWordDoc(path);
+  const canEdit = isWordDocument(path);
+  const canCorrect = isWordDocument(path);
   useEffect(() => {
     A.users().then(setUsers);
     A.shares().then((s) => { const x = s.outgoing.find((o) => o.path === path); if (x) { setSel(x.with); setTeacher(x.toTeacher); setMode(x.mode); } });
@@ -18,7 +18,7 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
   return (
     <div className="modal" onClick={onClose}>
       <div className="box" onClick={(e) => e.stopPropagation()}>
-        <h3>Partager « {path.split("/").pop()?.replace(/\.(?:doc\.html|word\.json|sheet\.json|slides\.json|canvas\.json|video\.json)$/, "")} »</h3>
+        <h3>Partager « {path.split("/").pop()?.replace(/\.(?:doc\.html|word\.json|docx|sheet\.json|slides\.json|canvas\.json|video\.json)$/i, "")} »</h3>
         <p className="muted">Avec les personnes de ta feuille d’appel uniquement.</p>
         <div className="list">
           {users.map((u) => (

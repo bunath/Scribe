@@ -31,7 +31,11 @@ async function call<T>(method: string, url: string, body?: unknown, raw?: BodyIn
   try {
     const res = await fetch(apiBase() + url, {
       method,
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(raw instanceof Blob && raw.type ? { "Content-Type": raw.type } : {}),
+      },
       body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
       signal: controller.signal,
     });
@@ -48,6 +52,31 @@ async function call<T>(method: string, url: string, body?: unknown, raw?: BodyIn
     if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
     if (!(error instanceof TypeError)) throw error;
     throw new Error("Serveur injoignable");
+  } finally { window.clearTimeout(timeout); }
+}
+
+async function callBytes(url: string, timeoutMs = 30_000): Promise<ArrayBuffer> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(apiBase() + url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let message = `Erreur ${res.status}`;
+      try { message = JSON.parse(text).error || message; } catch { /* réponse non JSON */ }
+      const error = new Error(message);
+      Object.assign(error, { scribeHttpError: true, status: res.status });
+      throw error;
+    }
+    return await res.arrayBuffer();
+  } catch (error) {
+    if ((error as Error).name === "AbortError") throw new Error(`Le serveur ne répond pas après ${Math.round(timeoutMs / 1000)} secondes.`);
+    if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
+    if (error instanceof TypeError) throw new Error("Serveur injoignable");
+    throw error;
   } finally { window.clearTimeout(timeout); }
 }
 
@@ -155,7 +184,7 @@ export const A = {
   },
   login: (sheet: string, user: string, secret: string) => call<{ token: string; mustReset: boolean; role: string }>("POST", "/login", { sheet, user, secret }),
   password: (newPassword: string) => call("POST", "/password", { newPassword }),
-  me: () => call<Me>("GET", "/me", undefined, undefined, 6_000),
+  me: () => call<Me>("GET", "/me", undefined, undefined, 4_000),
   users: () => call<{ id: string; name: string }[]>("GET", "/users"),
   ls: (l: Loc) => call<{ entries: Entry[]; canWrite: boolean }>("GET", `/ls?${qs(l)}`),
   size: (l: Loc) => call<{ size: number; files: number }>("GET", `/size?${qs(l)}`),
@@ -166,6 +195,7 @@ export const A = {
     const value = await call<unknown>("GET", `/file?${qs(l)}`);
     return typeof value === "string" ? value : JSON.stringify(value);
   },
+  readBytes: (l: Loc) => callBytes(`/file?${qs(l)}`),
   write: (l: Loc, data: BodyInit, snap = false) => call("PUT", `/file?${qs(l, snap ? { snap: "1" } : {})}`, undefined, data),
   writeWithProgress,
   uploadFile,
@@ -179,11 +209,14 @@ export const A = {
     const value = await call<unknown>("GET", `/version?${qs(l, { v: String(v) })}`);
     return typeof value === "string" ? value : JSON.stringify(value);
   },
+  versionBytes: (l: Loc, v: number) => callBytes(`/version?${qs(l, { v: String(v) })}`),
   shares: () => call<{ incoming: Share[]; outgoing: Share[] }>("GET", "/shares"),
   share: (path: string, withUsers: string[], toTeacher: boolean, mode: "view" | "edit") => call<{ ok: boolean; id: string }>("POST", "/shares", { path, withUsers, toTeacher, mode }),
   correction: (id: string) => call<{ base: string; html: string; at: number; status: string } | null>("GET", `/correction?share=${id}`),
-  saveCorrection: (id: string, html: string) => call("PUT", `/correction?share=${id}`, { html }),
-  acceptCorrection: (id: string) => call("POST", `/correction/accept?share=${id}`, {}),
+  saveCorrection: (id: string, html: string, base: string) => call("PUT", `/correction?share=${id}`, { html, base }),
+  acceptCorrection: (id: string, docx?: Blob) => docx
+    ? call("POST", `/correction/accept?share=${id}`, undefined, docx, 30_000)
+    : call("POST", `/correction/accept?share=${id}`, {}),
   adminUsers: () => call<{ id: string; name: string; pending: boolean }[]>("GET", "/admin/users"),
   regenerate: (ids: string[]) => call<{ users: Code[] }>("POST", "/admin/regenerate", { ids }),
   rules: () => call<Rule[]>("GET", "/admin/shared-rules"),

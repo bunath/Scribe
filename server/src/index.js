@@ -300,10 +300,10 @@ function target(req, suppliedQuery) {
       if (!isVideoProject(s.path) || String(q.asset).includes("/") || String(q.asset).includes("\\")) throw fail(400, "Pièce jointe invalide");
       const base = path.join(sd, s.owner), rel = `${s.path}.assets/${String(q.asset)}`;
       return { abs: safeJoin(base, rel), owner: s.owner, rel, share: s,
-        canWrite: isOwner || (invited && s.mode === "edit"), base };
+        canWrite: isOwner || (invited && s.mode === "edit" && isWordDoc(s.path)), base };
     }
     return { abs: safeJoin(path.join(sd, s.owner), s.path), owner: s.owner, rel: s.path, share: s,
-      canWrite: isOwner || (invited && s.mode === "edit"), base: path.join(sd, s.owner) };
+      canWrite: isOwner || (invited && s.mode === "edit" && isWordDocument(s.path)), base: path.join(sd, s.owner) };
   }
   const rel = String(q.path || "");
   if (q.scope === "shared") {
@@ -324,11 +324,13 @@ function target(req, suppliedQuery) {
 const needWrite = (t) => { if (!t.canWrite) throw fail(403, "Lecture seule"); };
 const isDoc = (p) => p.endsWith(".doc.html");
 const isWordDoc = (p) => p.endsWith(".word.json");
-const isTextDocument = (p) => isDoc(p) || isWordDoc(p);
+const isWordDocx = (p) => p.toLowerCase().endsWith(".docx");
+const isWordDocument = (p) => isWordDoc(p) || isWordDocx(p);
+const isTextDocument = (p) => isWordDocument(p);
 const isSheet = (p) => p.endsWith(".sheet.json");
 const isVideoProject = (p) => p.endsWith(".video.json");
-const isVersionable = (p) => isTextDocument(p) || isSheet(p) || isVideoProject(p) || p.endsWith(".slides.json") || p.endsWith(".canvas.json");
-const isCollaborative = (p) => isVersionable(p);
+const isVersionable = (p) => isDoc(p) || isWordDocument(p) || isSheet(p) || isVideoProject(p) || p.endsWith(".slides.json") || p.endsWith(".canvas.json");
+const isCollaborative = (p) => isWordDocument(p);
 
 // Historique : versions détaillées conservées 21 jours.
 const vDir = (t) => path.join(t.base, ".versions", crypto.createHash("sha1").update(t.rel).digest("hex").slice(0, 16));
@@ -343,7 +345,7 @@ function snapshot(t, force, actor = null) {
   const historyAge = recent.length ? at - recent[0] : 0;
   const interval = historyAge < 60 * 60_000 ? 10_000 : historyAge < 24 * 60 * 60_000 ? 60_000 : historyAge < 7 * 24 * 60 * 60_000 ? 5 * 60_000 : 15 * 60_000;
   if (!force && at - last < interval) return;
-  const suffix = isDoc(t.rel) ? ".html.gz" : ".json.gz", version = path.join(d, `${at}${suffix}`);
+  const suffix = isDoc(t.rel) ? ".html.gz" : isWordDocx(t.rel) ? ".docx.gz" : ".json.gz", version = path.join(d, `${at}${suffix}`);
   const original = fs.readFileSync(t.abs);
   fs.writeFileSync(version, gzipSync(original, { level: 1 }), { mode: 0o600 });
   fs.writeFileSync(`${version}.meta.json`, JSON.stringify({ at, by: actor?.name || "Système", userId: actor?.id || "", role: actor?.role || "system", size: original.length, storedSize: fs.statSync(version).size }), { mode: 0o600 });
@@ -481,10 +483,19 @@ app.post("/api/move", auth, wrap((req, res) => {
   if (!fs.existsSync(t.abs) || fs.existsSync(to)) throw fail(409, "Source absente ou destination existante");
   fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(t.abs, to); invalidateFolderSizes(); res.json({ ok: true });
 }));
-app.delete("/api/file", auth, wrap((req, res) => {
+app.delete("/api/file", auth, wrap(async (req, res) => {
   const t = target(req); needWrite(t);
   if (!t.rel) throw fail(400, "Impossible de supprimer la racine");
-  fs.rmSync(t.abs, { recursive: true, force: true }); invalidateFolderSizes(); res.json({ ok: true });
+  fs.rmSync(t.abs, { recursive: true, force: true });
+  // Supprimer aussi les partages dont le fichier (ou le dossier parent) vient d'être effacé.
+  if (!req.query.share && req.me.role === "user" && (req.query.scope || "me") === "me" && t.owner === req.me.id) {
+    const deletedPath = t.rel.replace(/\\/g, "/").replace(/\/+$/, "");
+    const before = req.me.meta.shares.length;
+    req.me.meta.shares = req.me.meta.shares.filter((share) => share.owner !== req.me.id ||
+      !(share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
+    if (req.me.meta.shares.length !== before) await saveMeta(req.me.sheet, req.me.meta);
+  }
+  invalidateFolderSizes(); res.json({ ok: true });
 }));
 app.get("/api/file", mediaAuth, wrap((req, res) => {
   const t = target(req);
@@ -651,7 +662,7 @@ app.post("/api/upload/:id/complete", auth, wrap((req, res) => {
 }));
 app.get("/api/versions", auth, wrap((req, res) => {
   const t = target(req); const d = vDir(t);
-  const suffix = isDoc(t.rel) ? ".html" : ".json";
+  const suffix = isDoc(t.rel) ? ".html" : isWordDocx(t.rel) ? ".docx" : ".json";
   const cutoff = Date.now() - HISTORY_DAYS * 24 * 60 * 60 * 1000;
   const versions = fs.existsSync(d) ? fs.readdirSync(d).filter((f) => f.endsWith(suffix) || f.endsWith(`${suffix}.gz`)).map((file) => {
     const compressed = file.endsWith(".gz");
@@ -664,11 +675,12 @@ app.get("/api/versions", auth, wrap((req, res) => {
   res.json(versions);
 }));
 app.get("/api/version", auth, wrap((req, res) => {
-  const t = target(req); const suffix = isDoc(t.rel) ? ".html" : ".json"; const d = vDir(t); const at = Number(req.query.v);
+  const t = target(req); const suffix = isDoc(t.rel) ? ".html" : isWordDocx(t.rel) ? ".docx" : ".json"; const d = vDir(t); const at = Number(req.query.v);
   const compressed = path.join(d, `${at}${suffix}.gz`), plain = path.join(d, `${at}${suffix}`), f = fs.existsSync(compressed) ? compressed : plain;
   if (!Number.isSafeInteger(at) || !fs.existsSync(f)) throw fail(404, "Version introuvable");
   const data = f.endsWith(".gz") ? gunzipSync(fs.readFileSync(f)) : fs.readFileSync(f);
-  res.type(suffix === ".html" ? "text/html" : "application/json").send(data);
+  if (suffix === ".docx") res.type("application/vnd.openxmlformats-officedocument.wordprocessingml.document").send(data);
+  else res.type(suffix === ".html" ? "text/html" : "application/json").send(data);
 }));
 
 // ── Partages ─────────────────────────────────────────────────────────────
@@ -676,9 +688,15 @@ app.get("/api/shares", auth, (req, res) => {
   const { id, role, meta } = req.me;
   const label = (s) => ({ id: s.id, name: s.name, path: s.path, owner: s.owner, ownerName: meta.users[s.owner]?.name || s.owner,
     with: s.with, mode: s.mode, toTeacher: s.toTeacher, createdAt: s.createdAt, correction: s.correction ? { at: s.correction.at, status: s.correction.status } : null });
+  const activeShares = meta.shares.filter((share) => {
+    try {
+      const file = safeJoin(path.join(sheetDir(req.me.sheet), share.owner), share.path);
+      return fs.existsSync(file) && !fs.statSync(file).isDirectory();
+    } catch { return false; }
+  });
   res.json({
-    incoming: meta.shares.filter((s) => (role === "admin" ? s.toTeacher : s.with.includes(id))).map(label),
-    outgoing: role === "admin" ? [] : meta.shares.filter((s) => s.owner === id).map(label),
+    incoming: activeShares.filter((s) => (role === "admin" ? s.toTeacher : s.with.includes(id))).map(label),
+    outgoing: role === "admin" ? [] : activeShares.filter((s) => s.owner === id).map(label),
   });
 });
 app.post("/api/shares", auth, wrap(async (req, res) => {
@@ -688,10 +706,10 @@ app.post("/api/shares", auth, wrap(async (req, res) => {
   if (typeof rel !== "string" || !Array.isArray(withUsers)) throw fail(400, "Paramètres de partage invalides");
   const abs = safeJoin(path.join(sheetDir(sheet), id), rel);
   if (!rel || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) throw fail(404, "Document introuvable");
-  if (toTeacher && !isTextDocument(rel)) throw fail(400, "Seuls les documents texte peuvent être envoyés en correction");
+  if (toTeacher && !isTextDocument(rel)) throw fail(400, "Seuls les documents WordScribe peuvent être envoyés en correction");
   const ids = withUsers.filter((u) => meta.users[u] && u !== id); // uniquement la même feuille d'appel
   let s = meta.shares.find((x) => x.owner === id && x.path === rel);
-  if (!s) { s = { id: rid(), owner: id, path: rel, name: path.basename(rel).replace(/\.(?:doc\.html|word\.json)$/, ""), with: [], mode: "view", toTeacher: false, createdAt: Date.now() }; meta.shares.push(s); }
+  if (!s) { s = { id: rid(), owner: id, path: rel, name: path.basename(rel).replace(/\.(?:doc\.html|word\.json|docx)$/i, ""), with: [], mode: "view", toTeacher: false, createdAt: Date.now() }; meta.shares.push(s); }
   s.with = ids; s.mode = isCollaborative(rel) && mode === "edit" ? "edit" : "view";
   const newlyTeacher = !!toTeacher && !s.toTeacher;
   s.toTeacher = !!toTeacher;
@@ -704,16 +722,23 @@ app.post("/api/shares", auth, wrap(async (req, res) => {
 // Correction par l'enseignant : le texte d'origine est conservé pour marquer les changements.
 app.put("/api/correction", auth, adminOnly, wrap(async (req, res) => {
   const t = target(req); const s = t.share;
-  if (!s || !s.toTeacher) throw fail(400, "Partage invalide");
-  const original = s.correction?.status === "pending" ? s.correction.base : fs.readFileSync(t.abs, "utf8");
+  if (!s || !s.toTeacher || !isWordDocument(t.rel)) throw fail(400, "Seuls les documents WordScribe peuvent être corrigés");
+  const submittedBase = typeof req.body.base === "string" ? req.body.base : "";
+  const original = s.correction?.status === "pending" ? s.correction.base : submittedBase || (isWordDocx(t.rel) ? "" : fs.readFileSync(t.abs, "utf8"));
+  if (!original) throw fail(400, "Rouvre le document dans WordScribe avant de commencer la correction");
   s.correction = { base: original, html: String(req.body.html || ""), at: Date.now(), status: "pending" };
   await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
 }));
 app.get("/api/correction", auth, wrap((req, res) => { const t = target(req); res.json(t.share?.correction || null); }));
-app.post("/api/correction/accept", auth, wrap(async (req, res) => {
+app.post("/api/correction/accept", express.raw({ type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", limit: "50mb" }), auth, wrap(async (req, res) => {
   const t = target(req); const s = t.share;
-  if (!s || s.owner !== req.me.id || !s.correction) throw fail(400, "Rien à accepter");
-  snapshot(t, true, req.me); fs.writeFileSync(t.abs, s.correction.html);
+  if (!s || !isWordDocument(t.rel) || s.owner !== req.me.id || !s.correction) throw fail(400, "Aucune correction WordScribe à accepter");
+  let restored;
+  if (isWordDocx(t.rel)) {
+    if (!Buffer.isBuffer(req.body) || req.body.length < 4 || req.body[0] !== 0x50 || req.body[1] !== 0x4b) throw fail(400, "Le document DOCX corrigé est manquant ou invalide");
+    restored = req.body;
+  } else restored = Buffer.from(s.correction.html, "utf8");
+  snapshot(t, true, req.me); fs.writeFileSync(t.abs, restored);
   s.correction = { ...s.correction, status: "accepted" }; await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
 }));
 

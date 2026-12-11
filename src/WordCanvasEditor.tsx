@@ -4,7 +4,8 @@ import { WordCanvas, type EditorHandle } from "@forevka/wordcanvas";
 import { diffWords } from "diff";
 import { A, type Me, type Version } from "./api";
 import type { Open } from "./App";
-import { docTitle, download, esc, fmtDate, fmtSize } from "./util";
+import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
+import { docxToWordDocument } from "./word-document";
 
 type State = "loading" | "saved" | "dirty" | "saving" | "error";
 type Correction = { base: string; html: string; at: number; status: string } | null;
@@ -85,6 +86,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const host = useRef<HTMLDivElement>(null);
   const runtime = useRef<{ editor: WordCanvas; handle: EditorHandle } | null>(null);
   const baseline = useRef("");
+  const correctionBase = useRef("");
   const timer = useRef<number>();
   const busy = useRef(false);
   const editable = open.canWrite || (me.role === "admin" && !!open.loc.share);
@@ -126,14 +128,16 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     try {
       if (corrector) {
         if (!correctionId.current) throw new Error("Partage de correction introuvable");
-        await A.saveCorrection(correctionId.current, serialized);
+        await A.saveCorrection(correctionId.current, serialized, correctionBase.current || serialized);
+      } else if (isWordDocx(open.name)) {
+        await A.write(open.loc, await current.editor.exportDocx(), forceSnapshot);
       } else await A.write(open.loc, serialized, forceSnapshot);
       baseline.current = serialized; setState("saved"); setMessage("");
       if (correctionId.current) setCorrection(await A.correction(correctionId.current).catch(() => null));
       return true;
     } catch (e) { setState("error"); setMessage((e as Error).message); return false; }
     finally { busy.current = false; }
-  }, [corrector, editable, open.loc]);
+  }, [corrector, editable, open.loc, open.name]);
 
   useEffect(() => {
     let active = true;
@@ -141,7 +145,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     setState("loading"); setMessage(""); setLoadProgress(0);
     (async () => {
       try {
-        let serialized = await A.read(open.loc);
+        let serialized = isWordDocx(open.name) ? "" : await A.read(open.loc);
         if (me.role === "user" && open.loc.path && !open.loc.share) {
           const currentShare = (await A.shares()).outgoing.find((share) => share.path === open.loc.path);
           correctionId.current = currentShare?.id;
@@ -150,9 +154,8 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         const c = correctionId.current ? await A.correction(correctionId.current).catch(() => null) : null;
         if (!active || !host.current) return;
         setCorrection(c);
-        if (corrector && c?.status === "pending") serialized = c.html;
-        let data: unknown;
-        try { data = JSON.parse(serialized); } catch { throw new Error("Ce document Word est illisible. Les anciens fichiers .doc.html restent disponibles avec l’ancien éditeur."); }
+        const correctionPending = corrector && c?.status === "pending";
+        if (correctionPending) serialized = c.html;
         mounted = new WordCanvas({
           container: host.current,
           readonly: !editable,
@@ -162,10 +165,19 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
           view: { toolbar: true, outline: true, statusBar: true, exportPdf: true, exportDocx: true },
         });
         const handle = await mounted.whenReady();
-        await handle.setDocument(data as Parameters<EditorHandle["setDocument"]>[0]);
+        if (isWordDocx(open.name) && !correctionPending) {
+          await mounted.openDocx(await A.readBytes(open.loc));
+        } else {
+          let data: unknown;
+          try { data = JSON.parse(serialized); }
+          catch { throw new Error("Ce document Word est illisible. Réimporte-le dans WordScribe pour le convertir au format DOCX."); }
+          await handle.setDocument(data as Parameters<EditorHandle["setDocument"]>[0]);
+        }
         if (!active) { mounted.destroy(); return; }
         runtime.current = { editor: mounted, handle };
-        baseline.current = JSON.stringify(handle.getDocument());
+        const initialDocument = JSON.stringify(handle.getDocument());
+        correctionBase.current = c?.base || initialDocument;
+        baseline.current = initialDocument;
         setState("saved"); setLoadProgress(100);
         if (editable) {
           const markDirty = () => {
@@ -185,7 +197,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       mounted?.destroy(); runtime.current = null;
       host.current?.replaceChildren();
     };
-  }, [locKey, editable, corrector, me.role, save]);
+  }, [locKey, editable, corrector, me.role, open.name, save]);
 
   const exportAs = async (format: "docx" | "pdf") => {
     try {
@@ -197,7 +209,11 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   };
   const previewVersion = async (at: number) => {
     setSelectedVersion(at); setHistoryLoading(true); setHistoryValue(""); setHistoryError("");
-    try { setHistoryValue(await A.version(open.loc, at)); }
+    try {
+      setHistoryValue(isWordDocx(open.name)
+        ? await docxToWordDocument(await A.versionBytes(open.loc, at))
+        : await A.version(open.loc, at));
+    }
     catch (e) { const message = (e as Error).message; setHistoryError(message); setMessage(`Aperçu impossible : ${message}`); }
     finally { setHistoryLoading(false); }
   };
@@ -218,7 +234,10 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     try {
       // Checkpoint the current editor state first so restoring never discards unsaved work.
       if (!await save(true)) return;
-      const data = JSON.parse(await A.version(open.loc, selectedVersion));
+      const serialized = isWordDocx(open.name)
+        ? await docxToWordDocument(await A.versionBytes(open.loc, selectedVersion))
+        : await A.version(open.loc, selectedVersion);
+      const data = JSON.parse(serialized);
       await runtime.current?.handle.setDocument(data);
       if (!await save(true)) return;
       setHistoryCurrent(JSON.stringify(runtime.current?.handle.getDocument() ?? data));
@@ -229,6 +248,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     try {
       if (!open.loc.path) return;
       if (!await save(true)) return;
+      correctionBase.current = baseline.current;
       const current = (await A.shares()).outgoing.find((share) => share.path === open.loc.path);
       const result = await A.share(open.loc.path, current?.with || [], true, current?.mode || "view");
       correctionId.current = result.id;
@@ -242,19 +262,19 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   return <section className="canvas-word-editor">
     <div className="canvas-word-topbar">
       <button onClick={async () => { if (editable && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
-      <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant" : editable ? "Document WordScribe" : "Lecture seule · WordScribe"}</small></div></div>
+      <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant · DOCX" : editable ? "Document DOCX · WordScribe" : "Lecture seule · DOCX"}</small></div></div>
       <span className={`save-indicator st-${state}`}>{state === "loading" ? "Ouverture du document…" : state === "dirty" ? "Modifications en cours…" : state === "saving" ? "Enregistrement…" : state === "error" ? "Enregistrement impossible" : "Enregistré"}</span>
       {message && <span className={state === "error" ? "err" : "muted"}>{message}</span>}
       <span className="grow" />
       {editable && me.role === "user" && !open.loc.share && (sentToTeacher
         ? <span className="toolbar-sent"><Send size={14} /> Envoyé à l’enseignant</span>
         : <button className="toolbar-accent" onClick={() => void sendForCorrection()}><Send size={15} /> Envoyer en correction</button>)}
+      {editable && <button title="Télécharger une copie Word au format DOCX" onClick={() => void exportAs("docx")}><Download size={15} /> Exporter .docx</button>}
       <details className="word-more-menu">
         <summary aria-label="Autres actions du document" title="Historique et exports"><MoreHorizontal size={19} /></summary>
         <div className="word-more-popover">
           <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); void openHistory(); }}><History size={15} />Historique des versions</button>
           {editable && <>
-            <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); void exportAs("docx"); }}><Download size={15} />Exporter Word</button>
             <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); void exportAs("pdf"); }}><Download size={15} />Exporter en PDF</button>
           </>}
         </div>
@@ -263,7 +283,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     {state === "loading" && <div className="word-load-progress"><i style={{ width: `${loadProgress}%` }} /></div>}
     {correction?.status === "pending" && <div className="word-correction-banner">
       <div><b>{corrector ? "Brouillon de correction" : "Ton enseignant a corrigé ce document"}</b><span>{corrector ? "Tes changements seront proposés à l’élève." : `Correction reçue le ${fmtDate(correction.at)}.`}</span></div>
-      <div className="word-correction-actions"><button onClick={() => setShowDiff((value) => !value)}>{showDiff ? "Masquer le détail" : "Voir les changements"}</button>{!corrector && me.role === "user" && correctionId.current && <button className="primary" onClick={async () => { try { await A.acceptCorrection(correctionId.current!); const corrected = JSON.parse(correction.html); await runtime.current?.handle.setDocument(corrected); baseline.current = JSON.stringify(runtime.current?.handle.getDocument()); setCorrection({ ...correction, status: "accepted" }); setShowDiff(false); setMessage("Correction acceptée ✓"); } catch (e) { setMessage((e as Error).message); } }}>Accepter la correction</button>}</div>
+      <div className="word-correction-actions"><button onClick={() => setShowDiff((value) => !value)}>{showDiff ? "Masquer le détail" : "Voir les changements"}</button>{!corrector && me.role === "user" && correctionId.current && <button className="primary" onClick={async () => { try { const corrected = JSON.parse(correction.html); await runtime.current?.handle.setDocument(corrected); const current = runtime.current; if (!current) throw new Error("Éditeur indisponible"); if (isWordDocx(open.name)) await A.acceptCorrection(correctionId.current!, await current.editor.exportDocx()); else await A.acceptCorrection(correctionId.current!); baseline.current = JSON.stringify(current.handle.getDocument()); setCorrection({ ...correction, status: "accepted" }); setShowDiff(false); setMessage("Correction acceptée ✓"); } catch (e) { setMessage((e as Error).message); } }}>Accepter la correction</button>}</div>
     </div>}
     {showDiff && correction && <pre className="word-diff-panel">{correctionDiff}</pre>}
     <div className="canvas-word-stage"><div ref={host} className="canvas-word-host" /></div>

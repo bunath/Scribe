@@ -12,7 +12,7 @@ export default function StartupScreen({ stage }: Props) {
   const [videoFailed, setVideoFailed] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   useEffect(() => {
-    const timer = window.setTimeout(() => setVideoReady(true), 500);
+    const timer = window.setTimeout(() => setVideoReady(true), 180);
     return () => window.clearTimeout(timer);
   }, []);
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;

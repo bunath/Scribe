@@ -1,6 +1,6 @@
 // Client Scribe : l'adresse du serveur vient de la configuration de publication, jamais de l'écran de connexion.
 export type Me = { sheet: string; id: string; role: "admin" | "user"; name: string; sheetName: string; mustReset: boolean };
-export type Entry = { name: string; type: "file" | "dir"; size: number; mtime: number };
+export type Entry = { name: string; type: "file" | "dir"; size?: number; mtime: number };
 export type Share = { id: string; name: string; path: string; owner: string; ownerName: string; with: string[]; mode: "view" | "edit"; toTeacher: boolean; createdAt: number; correction: { at: number; status: string } | null };
 /** Où se trouve un fichier : mon dossier, le dossier partagé, ou un document partagé avec moi. */
 export type Loc = { scope?: "me" | "shared"; path?: string; share?: string; asset?: string };
@@ -158,6 +158,7 @@ export const A = {
   me: () => call<Me>("GET", "/me", undefined, undefined, 6_000),
   users: () => call<{ id: string; name: string }[]>("GET", "/users"),
   ls: (l: Loc) => call<{ entries: Entry[]; canWrite: boolean }>("GET", `/ls?${qs(l)}`),
+  size: (l: Loc) => call<{ size: number; files: number }>("GET", `/size?${qs(l)}`),
   mkdir: (l: Loc) => call("POST", `/mkdir?${qs(l)}`, {}),
   move: (l: Loc, to: string) => call("POST", `/move?${qs(l)}`, { to }),
   del: (l: Loc) => call("DELETE", `/file?${qs(l)}`),

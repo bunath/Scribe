@@ -1,15 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { A, hasToken, logout, rememberSheetName, type Loc, type Me } from "./api";
-import Admin from "./Admin";
-import Corrections from "./Corrections";
-import Editor from "./Editor";
-import Files from "./Files";
-import Login from "./Login";
-import SharedWithMe from "./SharedWithMe";
 import StartupScreen from "./StartupScreen";
+import TransferCenter from "./TransferCenter";
 import { checkForUpdate } from "./update";
-import Viewer from "./Viewer";
+import { getTransferSnapshot } from "./transfer-store";
 import { isDoc, isWordDoc } from "./util";
 
 type Tab = "me" | "shared" | "incoming" | "corrections" | "admin";
@@ -17,6 +12,13 @@ type ServerStatus = "checking" | "online" | "offline";
 export type Open = { loc: Loc; name: string; canWrite: boolean };
 
 const WordCanvasEditor = lazy(() => import("./WordCanvasEditor"));
+const Admin = lazy(() => import("./Admin"));
+const Corrections = lazy(() => import("./Corrections"));
+const Editor = lazy(() => import("./Editor"));
+const Files = lazy(() => import("./Files"));
+const Login = lazy(() => import("./Login"));
+const SharedWithMe = lazy(() => import("./SharedWithMe"));
+const Viewer = lazy(() => import("./Viewer"));
 
 export default function App() {
   const desktop = isTauri();
@@ -28,6 +30,7 @@ export default function App() {
   const [serverError, setServerError] = useState("");
   const [tab, setTab] = useState<Tab>("me");
   const [open, setOpen] = useState<Open | null>(null);
+  const [resumeTarget, setResumeTarget] = useState<{ scope: "me" | "shared"; dir: string; serial: number } | null>(null);
   const openFile = useCallback((file: Open) => setOpen(file), []);
 
   const load = useCallback(async () => {
@@ -41,11 +44,7 @@ export default function App() {
   }, []);
   const connectServer = useCallback(async (startup = false) => {
     setServerStatus("checking"); setServerError("");
-    if (startup) {
-      setStartupStage("splash");
-      await new Promise((resolve) => window.setTimeout(resolve, 650));
-      setStartupStage("checking");
-    }
+    if (startup) setStartupStage("checking");
     try {
       await A.health();
       setServerStatus("online");
@@ -59,11 +58,13 @@ export default function App() {
     } catch (error) {
       setServerStatus("offline"); setServerError((error as Error).message);
       if (hasToken()) { logout(); setMe(null); }
-    } finally { setChecking(false); setBooted(true); }
+    } finally { setChecking(false); }
   }, [load]);
   const retryServer = useCallback(() => { void connectServer(); }, [connectServer]);
   useEffect(() => {
     void connectServer(true);
+    const timer = window.setTimeout(() => setBooted(true), 650);
+    return () => window.clearTimeout(timer);
   }, [connectServer]);
   useEffect(() => {
     if (!booted) return;
@@ -77,13 +78,18 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [booted]);
 
-  if (!booted || (checking && !me)) return <StartupScreen stage={startupStage} />;
-  if (!me) return <Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} />;
+  if (!booted) return <StartupScreen stage={startupStage} />;
+  if (!me) return <Suspense fallback={<StartupScreen stage="checking" />}><Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} /></Suspense>;
 
   const tabs: [Tab, string][] = me.role === "admin"
     ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"]]
     : [["me", "Mes dossiers"], ["incoming", "Partagés avec moi"], ["shared", "Tronc commun"]];
-  const go = (t: Tab) => { setTab(t); setOpen(null); };
+  const go = (t: Tab) => { setTab(t); setOpen(null); setResumeTarget(null); };
+  const resumeTransfer = (scope: "me" | "shared") => {
+    const pending = getTransferSnapshot();
+    setTab(scope); setOpen(null);
+    setResumeTarget({ scope, dir: pending?.scope === scope ? pending.dir : "", serial: Date.now() });
+  };
   const backToFiles = () => setOpen(null);
   const signOut = () => { if (me?.sheetName) rememberSheetName(me.sheetName); logout(); setMe(null); setOpen(null); };
   const wordFocus = !!open && isWordDoc(open.name);
@@ -98,20 +104,21 @@ export default function App() {
         <button onClick={signOut}>Déconnexion</button>
       </header>}
       <main className={wordFocus ? "word-focus-main" : ""}>
-        {open ? (
-          <Suspense fallback={<div className="center">Chargement de l’éditeur…</div>}>
-            {isWordDoc(open.name)
+        <Suspense fallback={<div className="center">Chargement de Scribe…</div>}>
+          {open ? (
+            isWordDoc(open.name)
               ? <WordCanvasEditor key={JSON.stringify(open.loc)} me={me} open={open} onClose={backToFiles} />
               : isDoc(open.name)
               ? <Editor key={JSON.stringify(open.loc)} me={me} open={open} onClose={backToFiles} />
-              : <Viewer open={open} onClose={backToFiles} />}
-          </Suspense>
-        ) : tab === "me" ? <Files key="me" me={me} scope="me" onOpen={openFile} />
-          : tab === "shared" ? <Files key="sh" me={me} scope="shared" onOpen={openFile} />
+              : <Viewer open={open} onClose={backToFiles} />
+          ) : tab === "me" ? <Files key={resumeTarget?.scope === "me" ? `me-${resumeTarget.serial}` : "me"} initialDir={resumeTarget?.scope === "me" ? resumeTarget.dir : ""} me={me} scope="me" onOpen={openFile} />
+          : tab === "shared" ? <Files key={resumeTarget?.scope === "shared" ? `sh-${resumeTarget.serial}` : "sh"} initialDir={resumeTarget?.scope === "shared" ? resumeTarget.dir : ""} me={me} scope="shared" onOpen={openFile} />
           : tab === "incoming" ? <SharedWithMe onOpen={openFile} />
           : tab === "corrections" ? <Corrections onOpen={openFile} />
           : <Admin />}
+        </Suspense>
       </main>
+      <TransferCenter onResume={resumeTransfer} />
     </div>
   );
 }

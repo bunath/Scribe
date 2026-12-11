@@ -341,7 +341,7 @@ function snapshot(t, force, actor = null) {
   const at = Math.max(Date.now(), last + 1), cutoff = at - HISTORY_DAYS * 24 * 60 * 60 * 1000;
   const recent = stamps.filter((stamp) => stamp >= cutoff);
   const historyAge = recent.length ? at - recent[0] : 0;
-  const interval = historyAge < 24 * 60 * 60 * 1000 ? 30_000 : historyAge < 7 * 24 * 60 * 60 * 1000 ? 5 * 60_000 : 30 * 60_000;
+  const interval = historyAge < 60 * 60_000 ? 10_000 : historyAge < 24 * 60 * 60_000 ? 60_000 : historyAge < 7 * 24 * 60 * 60_000 ? 5 * 60_000 : 15 * 60_000;
   if (!force && at - last < interval) return;
   const suffix = isDoc(t.rel) ? ".html.gz" : ".json.gz", version = path.join(d, `${at}${suffix}`);
   const original = fs.readFileSync(t.abs);
@@ -417,14 +417,51 @@ const historyPruner = setInterval(() => {
 }, 6 * 60 * 60 * 1000);
 historyPruner.unref?.();
 
+const folderSizeCache = new Map();
+async function calculateFolderSize(root) {
+  let size = 0, files = 0;
+  const pending = [root];
+  while (pending.length) {
+    const dir = pending.pop();
+    let entries;
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
+    catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    const statJobs = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name.startsWith("_")) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) statJobs.push(full);
+    }
+    for (let i = 0; i < statJobs.length; i += 128) {
+      const stats = await Promise.all(statJobs.slice(i, i + 128).map((file) => fs.promises.stat(file).catch((error) => error.code === "ENOENT" ? null : Promise.reject(error))));
+      for (const stat of stats) if (stat?.isFile()) { size += stat.size; files += 1; }
+    }
+  }
+  return { size, files };
+}
+const invalidateFolderSizes = () => folderSizeCache.clear();
+
 app.get("/api/ls", auth, wrap((req, res) => {
   const t = target(req);
   if (!fs.existsSync(t.abs)) { if (!t.rel) fs.mkdirSync(t.abs, { recursive: true }); else throw fail(404, "Introuvable"); }
   const entries = fs.readdirSync(t.abs, { withFileTypes: true }).filter((e) => !e.name.startsWith(".") && !e.name.startsWith("_"))
     .map((e) => { const st = fs.statSync(path.join(t.abs, e.name));
-      return { name: e.name, type: e.isDirectory() ? "dir" : "file", size: st.size, mtime: st.mtimeMs }; })
+      return { name: e.name, type: e.isDirectory() ? "dir" : "file", ...(e.isDirectory() ? {} : { size: st.size }), mtime: st.mtimeMs }; })
     .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name, "fr") : a.type === "dir" ? -1 : 1));
   res.json({ entries, canWrite: t.canWrite });
+}));
+app.get("/api/size", auth, wrap(async (req, res) => {
+  const t = target(req);
+  let stat;
+  try { stat = await fs.promises.stat(t.abs); }
+  catch (error) { if (error.code === "ENOENT") throw fail(404, "Dossier introuvable"); throw error; }
+  if (!stat.isDirectory()) return res.json({ size: stat.size, files: 1 });
+  const cached = folderSizeCache.get(t.abs);
+  if (cached && cached.until > Date.now()) return res.json(cached.value);
+  const value = await calculateFolderSize(t.abs);
+  folderSizeCache.set(t.abs, { value, until: Date.now() + 5 * 60_000 });
+  res.json(value);
 }));
 app.post("/api/media-ticket", auth, wrap((req, res) => {
   const t = target(req);
@@ -436,18 +473,18 @@ app.post("/api/media-ticket", auth, wrap((req, res) => {
       loc: { share: req.query.share || "", scope: req.query.share ? "" : req.query.scope || "me", path: req.query.share ? "" : req.query.path || "", asset: req.query.asset || "" }, expires: Date.now() + 15 * 60_000 });
   res.json({ ticket: id });
 }));
-app.post("/api/mkdir", auth, wrap((req, res) => { const t = target(req); needWrite(t); fs.mkdirSync(t.abs, { recursive: true }); res.json({ ok: true }); }));
+app.post("/api/mkdir", auth, wrap((req, res) => { const t = target(req); needWrite(t); fs.mkdirSync(t.abs, { recursive: true }); invalidateFolderSizes(); res.json({ ok: true }); }));
 app.post("/api/move", auth, wrap((req, res) => {
   const t = target(req); needWrite(t);
   const to = safeJoin(t.base, req.body.to);
   if (to === t.abs || to.startsWith(t.abs + path.sep)) throw fail(400, "Impossible de déplacer un dossier dans lui-même");
   if (!fs.existsSync(t.abs) || fs.existsSync(to)) throw fail(409, "Source absente ou destination existante");
-  fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(t.abs, to); res.json({ ok: true });
+  fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(t.abs, to); invalidateFolderSizes(); res.json({ ok: true });
 }));
 app.delete("/api/file", auth, wrap((req, res) => {
   const t = target(req); needWrite(t);
   if (!t.rel) throw fail(400, "Impossible de supprimer la racine");
-  fs.rmSync(t.abs, { recursive: true, force: true }); res.json({ ok: true });
+  fs.rmSync(t.abs, { recursive: true, force: true }); invalidateFolderSizes(); res.json({ ok: true });
 }));
 app.get("/api/file", mediaAuth, wrap((req, res) => {
   const t = target(req);
@@ -468,7 +505,7 @@ app.put("/api/file", auth, wrap(async (req, res) => {
   try {
     await pipeline(req, limiter, fs.createWriteStream(tmp, { flags: "wx", mode: 0o600 }));
     if (isVersionable(t.rel)) snapshot(t, req.query.snap === "1", req.me);
-    fs.renameSync(tmp, t.abs);
+    fs.renameSync(tmp, t.abs); invalidateFolderSizes();
   } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
   res.json({ ok: true, mtime: Date.now() });
 }));
@@ -605,6 +642,7 @@ app.post("/api/upload/:id/complete", auth, wrap((req, res) => {
   fs.mkdirSync(path.dirname(session.target.abs), { recursive: true });
   if (isVersionable(session.target.rel)) snapshot(session.target, false, req.me);
   fs.renameSync(session.partPath, session.target.abs);
+  invalidateFolderSizes();
   fs.rmSync(session.metaPath, { force: true });
   const completedAt = Date.now(), finalStat = fs.statSync(session.target.abs);
   fs.mkdirSync(path.dirname(session.donePath), { recursive: true, mode: 0o700 });

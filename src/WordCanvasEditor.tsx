@@ -17,7 +17,7 @@ const comicNeueFontUrl = (file: string) => {
 const wordCanvasFonts = () => ({
   fonts: [{
     family: "Comic Neue",
-    label: "Comic Neue · style Comic Sans",
+    label: "Comic Sans",
     faces: {
       regular: comicNeueFontUrl("ComicNeue-Regular.ttf"),
       bold: comicNeueFontUrl("ComicNeue-Bold.ttf"),
@@ -44,6 +44,40 @@ function documentWords(serialized: string) {
   } catch { return serialized; }
 }
 
+function WordPreview({ serialized, label }: { serialized: string; label: string }) {
+  const host = useRef<HTMLDivElement>(null);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  useEffect(() => {
+    let active = true;
+    let editor: WordCanvas | null = null;
+    setStatus("loading");
+    try {
+      const data = JSON.parse(serialized);
+      if (!host.current) return;
+      editor = new WordCanvas({
+        container: host.current,
+        readonly: true,
+        fonts: wordCanvasFonts(),
+        overrideDefaultStyles: { fontFamily: "Comic Neue", fontSizePx: 16 },
+        view: { toolbar: false, outline: false, statusBar: false, verticalRuler: false },
+      });
+      const instance = editor;
+      void instance.whenReady().then((handle) => handle.setDocument(data as Parameters<EditorHandle["setDocument"]>[0]))
+        .then(() => { if (active) setStatus("ready"); })
+        .catch(() => { if (active) setStatus("error"); });
+    } catch { setStatus("error"); }
+    return () => {
+      active = false;
+      editor?.destroy();
+      host.current?.replaceChildren();
+    };
+  }, [serialized]);
+  return <section className="history-preview-pane">
+    <header>{label}</header>
+    <div className="history-preview-canvas"><div ref={host} />{status !== "ready" && <span>{status === "error" ? "Aperçu impossible" : "Préparation de l’aperçu…"}</span>}</div>
+  </section>;
+}
+
 export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: Open; onClose: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   const runtime = useRef<{ editor: WordCanvas; handle: EditorHandle } | null>(null);
@@ -57,17 +91,33 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [loadProgress, setLoadProgress] = useState(0);
   const [versions, setVersions] = useState<Version[] | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  const [historyCurrent, setHistoryCurrent] = useState("");
+  const [historyValue, setHistoryValue] = useState("");
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [correction, setCorrection] = useState<Correction>(null);
+  const [sentToTeacher, setSentToTeacher] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const title = docTitle(open.name);
   const locKey = JSON.stringify(open.loc);
   const correctionId = useRef<string | undefined>(open.loc.share);
 
   const save = useCallback(async (forceSnapshot = false) => {
+    if (!editable) return false;
+    // Plusieurs actions peuvent demander une sauvegarde simultanément (autosave,
+    // envoi à l’enseignant, ouverture de l’historique). Attendre l’écriture en
+    // cours évite de partager ou restaurer un état périmé.
+    const deadline = Date.now() + 15_000;
+    while (busy.current && Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+    }
+    if (busy.current) {
+      setState("error"); setMessage("L’enregistrement prend trop de temps. Réessaie avant de continuer.");
+      return false;
+    }
     const current = runtime.current;
-    if (!current || !editable || busy.current) return;
+    if (!current) return false;
     const serialized = JSON.stringify(current.handle.getDocument());
-    if (!forceSnapshot && serialized === baseline.current) { setState("saved"); return; }
+    if (!forceSnapshot && serialized === baseline.current) { setState("saved"); return true; }
     busy.current = true; setState("saving");
     try {
       if (corrector) {
@@ -76,7 +126,8 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       } else await A.write(open.loc, serialized, forceSnapshot);
       baseline.current = serialized; setState("saved"); setMessage("");
       if (correctionId.current) setCorrection(await A.correction(correctionId.current).catch(() => null));
-    } catch (e) { setState("error"); setMessage((e as Error).message); }
+      return true;
+    } catch (e) { setState("error"); setMessage((e as Error).message); return false; }
     finally { busy.current = false; }
   }, [corrector, editable, open.loc]);
 
@@ -87,8 +138,10 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     (async () => {
       try {
         let serialized = await A.read(open.loc);
-        if (!correctionId.current && me.role === "user" && open.loc.path) {
-          correctionId.current = (await A.shares()).outgoing.find((share) => share.path === open.loc.path)?.id;
+        if (me.role === "user" && open.loc.path && !open.loc.share) {
+          const currentShare = (await A.shares()).outgoing.find((share) => share.path === open.loc.path);
+          correctionId.current = currentShare?.id;
+          setSentToTeacher(!!currentShare?.toTeacher);
         }
         const c = correctionId.current ? await A.correction(correctionId.current).catch(() => null) : null;
         if (!active || !host.current) return;
@@ -138,20 +191,45 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       download(`${title}.${format}`, blob, format === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
     } catch (e) { setMessage(`Export impossible : ${(e as Error).message}`); }
   };
+  const previewVersion = async (at: number) => {
+    setSelectedVersion(at); setHistoryLoading(true); setHistoryValue("");
+    try { setHistoryValue(await A.version(open.loc, at)); }
+    catch (e) { setMessage(`Aperçu impossible : ${(e as Error).message}`); }
+    finally { setHistoryLoading(false); }
+  };
+  const openHistory = async () => {
+    setVersions([]); setSelectedVersion(null); setHistoryValue("");
+    setHistoryLoading(true);
+    try {
+      if (editable && !corrector && !await save(true)) return;
+      setHistoryCurrent(runtime.current ? JSON.stringify(runtime.current.handle.getDocument()) : "{}");
+      const items = await A.versions(open.loc);
+      setVersions(items);
+      if (items.length) await previewVersion(items[0].at);
+    } catch (e) { setMessage(`Historique impossible : ${(e as Error).message}`); }
+    finally { setHistoryLoading(false); }
+  };
   const restore = async () => {
     if (selectedVersion === null || !confirm("Restaurer cette version du document ?")) return;
     try {
+      // Checkpoint the current editor state first so restoring never discards unsaved work.
+      if (!await save(true)) return;
       const data = JSON.parse(await A.version(open.loc, selectedVersion));
       await runtime.current?.handle.setDocument(data);
-      await save(true); setVersions(null); setSelectedVersion(null); setMessage("Version restaurée et enregistrée");
+      if (!await save(true)) return;
+      setHistoryCurrent(JSON.stringify(runtime.current?.handle.getDocument() ?? data));
+      setVersions(null); setSelectedVersion(null); setHistoryValue(""); setMessage("Version restaurée et enregistrée");
     } catch (e) { setMessage(`Restauration impossible : ${(e as Error).message}`); }
   };
   const sendForCorrection = async () => {
     try {
       if (!open.loc.path) return;
+      if (!await save(true)) return;
       const current = (await A.shares()).outgoing.find((share) => share.path === open.loc.path);
       const result = await A.share(open.loc.path, current?.with || [], true, current?.mode || "view");
       correctionId.current = result.id;
+      setSentToTeacher(true);
+      setCorrection(await A.correction(result.id).catch(() => null));
       setMessage("Document envoyé à l’enseignant ✓");
     } catch (e) { setMessage((e as Error).message); }
   };
@@ -159,16 +237,18 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
 
   return <section className="canvas-word-editor">
     <div className="canvas-word-topbar">
-      <button onClick={async () => { if (state === "dirty" || state === "error") await save(); onClose(); }}><ArrowLeft size={17} /> Retour</button>
+      <button onClick={async () => { if (editable && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
       <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant" : editable ? "Document WordScribe" : "Lecture seule · WordScribe"}</small></div></div>
       <span className={`save-indicator st-${state}`}>{state === "loading" ? "Ouverture du document…" : state === "dirty" ? "Modifications en cours…" : state === "saving" ? "Enregistrement…" : state === "error" ? "Enregistrement impossible" : "Enregistré"}</span>
       {message && <span className={state === "error" ? "err" : "muted"}>{message}</span>}
       <span className="grow" />
-      {editable && me.role === "user" && !open.loc.share && <button className="toolbar-accent" onClick={() => void sendForCorrection()}><Send size={15} /> Envoyer en correction</button>}
+      {editable && me.role === "user" && !open.loc.share && (sentToTeacher
+        ? <span className="toolbar-sent"><Send size={14} /> Envoyé à l’enseignant</span>
+        : <button className="toolbar-accent" onClick={() => void sendForCorrection()}><Send size={15} /> Envoyer en correction</button>)}
       <details className="word-more-menu">
         <summary aria-label="Autres actions du document" title="Historique et exports"><MoreHorizontal size={19} /></summary>
         <div className="word-more-popover">
-          <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); A.versions(open.loc).then(setVersions).catch((e) => setMessage((e as Error).message)); setSelectedVersion(null); }}><History size={15} />Historique des versions</button>
+          <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); void openHistory(); }}><History size={15} />Historique des versions</button>
           {editable && <>
             <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); void exportAs("docx"); }}><Download size={15} />Exporter Word</button>
             <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); void exportAs("pdf"); }}><Download size={15} />Exporter en PDF</button>
@@ -183,11 +263,27 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     </div>}
     {showDiff && correction && <pre className="word-diff-panel">{correctionDiff}</pre>}
     <div className="canvas-word-stage"><div ref={host} className="canvas-word-host" /></div>
-    {versions && <div className="editor-overlay" onClick={() => setVersions(null)}><aside className="editor-history-panel" onClick={(event) => event.stopPropagation()}>
+    {versions && <div className="editor-overlay history-overlay" onClick={() => setVersions(null)}><aside className="editor-history-panel history-window" onClick={(event) => event.stopPropagation()}>
       <div className="history-heading"><div><b>Historique des versions</b><small>Conservé pendant 3 semaines</small></div><button onClick={() => setVersions(null)} aria-label="Fermer"><X size={17} /></button></div>
-      {!versions.length && <p className="muted">Aucune version enregistrée pour le moment.</p>}
-      {versions.map((version) => <button key={version.at} className={`history-item ${selectedVersion === version.at ? "selected" : ""}`} onClick={() => setSelectedVersion(version.at)}><b>{fmtDate(version.at)}</b><span>{version.by} · {version.role === "admin" ? "enseignant" : "membre"}</span><small>{fmtSize(version.size)}</small></button>)}
-      {editable && selectedVersion !== null && <button className="primary history-restore" onClick={() => void restore()}>Restaurer cette version</button>}
+      <div className="history-content">
+        <nav className="history-version-list" aria-label="Versions enregistrées">
+          {historyLoading && !versions.length && <p className="muted">Chargement des versions…</p>}
+          {!historyLoading && !versions.length && <p className="muted">Aucune version enregistrée pour le moment.</p>}
+          {versions.map((version) => <button key={version.at} className={`history-item ${selectedVersion === version.at ? "selected" : ""}`} onClick={() => void previewVersion(version.at)}><b>{fmtDate(version.at)}</b><span>{version.by} · {version.role === "admin" ? "enseignant" : "membre"}</span><small>{fmtSize(version.size)}</small></button>)}
+          {editable && selectedVersion !== null && <button className="primary history-restore" onClick={() => void restore()}>Restaurer cette version</button>}
+        </nav>
+        <div className="history-compare">
+          {selectedVersion === null ? <div className="history-empty-preview">Sélectionne une version pour la prévisualiser avant restauration.</div> : <>
+            <p className="history-preview-note">Compare la version choisie avec le document actuel. Les passages marqués sont les différences de texte ; la mise en page complète est visible dans les aperçus.</p>
+            {historyValue && historyCurrent && <pre className="history-text-diff">{diffWords(documentWords(historyValue), documentWords(historyCurrent)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>)}</pre>}
+            <div className="history-preview-panes">
+              {historyValue && <WordPreview serialized={historyValue} label="Version sélectionnée · à restaurer" />}
+              {historyCurrent && <WordPreview serialized={historyCurrent} label="Document actuel" />}
+            </div>
+            {historyLoading && <div className="history-loading"><LoaderCircle className="spin" size={17} /> Chargement de l’aperçu…</div>}
+          </>}
+        </div>
+      </div>
     </aside></div>}
     {state === "loading" && <div className="word-loading-cover"><LoaderCircle className="spin" size={20} /> Chargement de WordScribe…</div>}
   </section>;

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FileText, Film, Folder, FolderPlus, Image as ImageIcon, LoaderCircle, MoreHorizontal, Music2, Plus, Search, Send, Share2, Trash2, Upload, X } from "lucide-react";
+import { FileText, Film, Folder, FolderPlus, HardDrive, Image as ImageIcon, LoaderCircle, MoreHorizontal, Music2, Plus, Search, Send, Share2, Trash2, Upload, X } from "lucide-react";
 import { A, type Entry, type Me } from "./api";
 import type { Open } from "./App";
 import ShareDialog from "./ShareDialog";
 import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, join, parent } from "./util";
 import { createBlankWordDocument, importDocxToWordDocument } from "./word-document";
+import { beginTransfer, clearTransfer, getTransferSnapshot, markTransfer, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
@@ -21,8 +22,8 @@ function FileIcon({ entry }: { entry: Entry }) {
   return <span className="file-icon text"><FileText size={19} /></span>;
 }
 
-export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "shared"; onOpen: (o: Open) => void }) {
-  const [dir, setDir] = useState("");
+export default function Files({ me, scope, onOpen, initialDir = "" }: { me: Me; scope: "me" | "shared"; onOpen: (o: Open) => void; initialDir?: string }) {
+  const [dir, setDir] = useState(initialDir);
   const [list, setList] = useState<Entry[]>([]);
   const [canWrite, setCanWrite] = useState(false);
   const [err, setErr] = useState("");
@@ -33,6 +34,9 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
   const [createKind, setCreateKind] = useState<CreateKind>(null);
   const [createName, setCreateName] = useState("");
   const [progress, setProgress] = useState<ImportProgress | null>(null);
+  const [folderSizes, setFolderSizes] = useState<Record<string, { size: number; files: number }>>({});
+  const [folderSizeLoading, setFolderSizeLoading] = useState<Record<string, boolean>>({});
+  const transfer = useTransferSnapshot();
   const input = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const uploadAbort = useRef<AbortController | null>(null);
@@ -41,13 +45,21 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
     folderInput.current?.setAttribute("webkitdirectory", "");
     folderInput.current?.setAttribute("directory", "");
   }, []);
+  useEffect(() => { setDir(initialDir); }, [initialDir]);
 
   const refresh = useCallback(async () => {
     try { const r = await A.ls({ scope, path: dir }); setList(r.entries); setCanWrite(r.canWrite); setErr(""); }
     catch (e) { setErr((e as Error).message); }
   }, [scope, dir]);
   useEffect(() => { void refresh(); }, [refresh]);
-  const run = (fn: () => Promise<unknown>) => fn().then(() => { setNotice(""); return refresh(); }).catch((e) => setErr((e as Error).message));
+  const run = (fn: () => Promise<unknown>) => fn().then(() => { setNotice(""); setFolderSizes({}); return refresh(); }).catch((e) => setErr((e as Error).message));
+  const calculateFolderSize = async (path: string) => {
+    const key = `${scope}:${path}`;
+    setFolderSizeLoading((current) => ({ ...current, [key]: true }));
+    try { const result = await A.size({ scope, path }); setFolderSizes((current) => ({ ...current, [key]: result })); }
+    catch (e) { setErr((e as Error).message); }
+    finally { setFolderSizeLoading((current) => ({ ...current, [key]: false })); }
+  };
 
   const upload = async (files: FileList | File[]) => {
     const selected = Array.from(files);
@@ -57,7 +69,9 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
     const gib = 1024 ** 3;
     if (totalBytes >= 10 * gib && !confirm(`Tu vas importer ${selected.length} fichier${selected.length > 1 ? "s" : ""} (${fmtSize(totalBytes)}). L’envoi se fera fichier par fichier, par morceaux de 8 Mo, avec reprise possible après une coupure. Continuer ?`)) return;
     setErr(""); setNotice("");
-    const controller = new AbortController(); uploadAbort.current = controller;
+    const mode = selected.some((file) => !!(file as File & { webkitRelativePath?: string }).webkitRelativePath) ? "folder" : "files";
+    beginTransfer({ scope, dir, mode, total: selected.length, totalBytes, name: selected.length > 1 ? `${selected.length} fichiers` : selected[0].name });
+    const controller = new AbortController(); uploadAbort.current = controller; setTransferController(controller);
     let completedBytes = 0, succeeded = 0, paused = false;
     const failures: string[] = [];
     const conversionLimit = 20 * 1024 * 1024;
@@ -72,7 +86,10 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
       let path = join(dir, relativePath);
       let source: File = f;
       let phase = "Envoi par morceaux";
-      const setFileProgress = (pct: number | null, label = phase) => setProgress({ index, total: selected.length, name: relativePath, phase: label, percent: pct, bytesDone: Math.min(totalBytes, completedBytes + f.size * (pct || 0) / 100), totalBytes });
+      const setFileProgress = (pct: number | null, label = phase) => {
+        const next = { index, total: selected.length, name: relativePath, phase: label, percent: pct, bytesDone: Math.min(totalBytes, completedBytes + f.size * (pct || 0) / 100), totalBytes };
+        setProgress(next); updateTransfer(next);
+      };
       try {
         if (e === "docx" && f.size <= conversionLimit) {
           setFileProgress(null, "Conversion du document Word…");
@@ -101,17 +118,25 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
       }
       if (paused) break;
     }
-    uploadAbort.current = null;
+    uploadAbort.current = null; setTransferController(null);
+    setFolderSizes({});
     await refresh();
     if (paused) {
-      setProgress((p) => p ? { ...p, error: "Import mis en pause. Sélectionne à nouveau ce dossier ou ces fichiers pour reprendre au dernier morceau confirmé.", phase: "En pause" } : null);
+      const current = getTransferSnapshot();
+      if (current) { const pauseMessage = "Import mis en pause. Les morceaux reçus restent sur le serveur."; setProgress({ ...current, error: pauseMessage, phase: "En pause" }); markTransfer("paused", "En pause", pauseMessage); }
       setNotice("Import en pause. Les morceaux déjà reçus sont conservés pour une reprise.");
     } else {
       const remaining = selected.length - succeeded - failures.length;
       if (succeeded) setNotice(`${succeeded} fichier${succeeded > 1 ? "s" : ""} importé${succeeded > 1 ? "s" : ""} ✓${remaining ? ` · ${remaining} non commencé(s)` : ""}`);
       if (failures.length) setErr(`Import incomplet : ${failures.slice(0, 3).join(" · ")}${failures.length > 3 ? ` · et ${failures.length - 3} autre(s)` : ""}`);
-      setProgress((p) => p ? { ...p, phase: failures.length ? "Import terminé avec des erreurs" : "Import terminé", percent: p.error ? p.percent : 100, bytesDone: completedBytes } : null);
-      window.setTimeout(() => setProgress(null), 8000);
+      const current = getTransferSnapshot();
+      if (current) {
+        const complete = { ...current, phase: failures.length ? "Import terminé avec des erreurs" : "Import terminé", percent: current.error ? current.percent : 100, bytesDone: completedBytes };
+        setProgress(complete);
+        if (failures.length) markTransfer("error", complete.phase, failures[0]);
+        else markTransfer("complete", complete.phase);
+      }
+      window.setTimeout(() => { setProgress(null); if (!failures.length) clearTransfer(); }, 8000);
     }
   };
 
@@ -140,6 +165,7 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
   const crumbs = dir ? dir.split("/") : [];
   const place = scope === "shared" ? "Tronc commun" : "Mon espace personnel";
   const overallProgress = progress?.totalBytes ? Math.min(100, Math.round(progress.bytesDone / progress.totalBytes * 100)) : progress?.percent || 0;
+  const resumableTransfer = transfer && transfer.status !== "active" && transfer.status !== "complete" && transfer.scope === scope && transfer.dir === dir ? transfer : null;
   const subtitle = scope === "shared"
     ? "Espace commun de la feuille d’appel · les droits dépendent des réglages de l’enseignant."
     : "Tes fichiers restent privés tant que tu ne les partages pas.";
@@ -162,11 +188,12 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
           {crumbs.map((c, i) => <span key={i}><span className="crumb-sep">/</span><button onClick={() => setDir(crumbs.slice(0, i + 1).join("/"))}>{c}</button></span>)}</div>
         <label className="search-box"><Search size={16} /><input aria-label="Rechercher dans ce dossier" placeholder="Rechercher dans ce dossier…" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
       </div>
+      {resumableTransfer && <div className="workspace-alert transfer-recovery-banner"><span><b>Transfert à reprendre</b><small>Les morceaux déjà reçus sont conservés. Sélectionne à nouveau la même source pour continuer.</small></span><button onClick={() => (resumableTransfer.mode === "folder" ? folderInput.current : input.current)?.click()}>{resumableTransfer.mode === "folder" ? "Choisir à nouveau le dossier" : "Choisir à nouveau les fichiers"}</button></div>}
       {progress && <div className={`upload-progress ${progress.error ? "has-error" : ""}`}>
         <div className="upload-progress-icon">{progress.error ? <X size={17} /> : progress.percent === null ? <LoaderCircle className="spin" size={17} /> : <Upload size={17} />}</div>
         <div className="upload-progress-body"><div><b>{progress.error || progress.name}</b><span>{progress.phase} · {progress.index + 1}/{progress.total}</span></div><div className="progress-track"><i className={progress.percent === null ? "indeterminate" : ""} style={progress.percent === null ? undefined : { width: `${overallProgress}%` }} /></div></div>
         <span className="progress-percent">{progress.percent === null ? "…" : `${overallProgress}%`}<small>{fmtSize(progress.bytesDone)} / {fmtSize(progress.totalBytes)}</small></span>
-        {uploadAbort.current ? <button className="pause-upload" onClick={() => uploadAbort.current?.abort()}>Mettre en pause</button> : <button aria-label="Fermer l’avancement" onClick={() => setProgress(null)}><X size={16} /></button>}
+        {uploadAbort.current ? <button className="pause-upload" onClick={pauseTransfer}>Mettre en pause</button> : <button aria-label="Fermer l’avancement" onClick={() => { setProgress(null); clearTransfer(); }}><X size={16} /></button>}
       </div>}
       {err && <div className="workspace-alert error">{err}<button onClick={() => setErr("")}><X size={15} /></button></div>}
       {notice && <div className="workspace-alert success">{notice}<button onClick={() => setNotice("")}><X size={15} /></button></div>}
@@ -176,16 +203,19 @@ export default function Files({ me, scope, onOpen }: { me: Me; scope: "me" | "sh
         {dir && <div className="file-row-wrap parent-row-wrap"><button className="file-row parent-row" onClick={() => setDir(parent(dir))}><span className="file-name"><span className="file-icon folder"><Folder size={19} /></span><b>Dossier parent</b></span><span className="muted">—</span><span className="muted">Revenir</span><span className="row-chevron">‹</span></button><div className="file-row-actions" aria-hidden="true" /></div>}
         {filtered.map((entry) => {
           const path = join(dir, entry.name);
+          const sizeKey = `${scope}:${path}`;
+          const folderSize = folderSizes[sizeKey];
           const openable = entry.type === "file";
           const documentFile = isDoc(entry.name) || isWordDoc(entry.name);
           const shareable = scope === "me" && entry.type === "file" && (documentFile || isVideoProject(entry.name));
           return <div key={entry.name} className="file-row-wrap">
             <button className="file-row" onClick={() => entry.type === "dir" ? setDir(path) : onOpen({ loc: { scope, path }, name: entry.name, canWrite })}>
               <span className="file-name"><FileIcon entry={entry} /><span><b>{prettyName(entry.name)}</b><small>{entry.type === "dir" ? "Dossier" : ext(entry.name).toUpperCase()}</small></span></span>
-              <span className="muted">{entry.type === "file" ? fmtSize(entry.size) : "—"}</span>
+              <span className="muted file-size-value">{entry.type === "file" ? fmtSize(entry.size || 0) : folderSize ? <>{fmtSize(folderSize.size)}<small>{folderSize.files} fichier{folderSize.files === 1 ? "" : "s"}</small></> : folderSizeLoading[sizeKey] ? "Calcul…" : "—"}</span>
               <span className="muted">{fmtDate(entry.mtime)}</span><span className="row-chevron">›</span>
             </button>
             <div className="file-row-actions" onClick={(e) => e.stopPropagation()}>
+              {entry.type === "dir" && <button className="folder-size-action" disabled={folderSizeLoading[sizeKey]} title={folderSize ? "Recalculer la taille du dossier" : "Calculer la taille du dossier"} aria-label={`${folderSize ? "Recalculer" : "Calculer"} la taille de ${prettyName(entry.name)}`} onClick={() => void calculateFolderSize(path)}><HardDrive size={16} /></button>}
               {documentFile && me.role === "user" && scope === "me" && <button className="send-correction" title="Envoyer à l’enseignant pour correction" aria-label={`Envoyer ${prettyName(entry.name)} à l’enseignant pour correction`} onClick={() => void sendCorrection(path)}><Send size={15} /><span>Envoyer à correction</span></button>}
               {(shareable || canWrite) && <details className="file-action-menu">
                 <summary aria-label={`Actions pour ${prettyName(entry.name)}`} title="Autres actions"><MoreHorizontal size={19} /></summary>

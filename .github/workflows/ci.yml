@@ -15,6 +15,27 @@ jobs:
   front:
     name: Types, build web et tests serveur
     runs-on: ubuntu-24.04
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: ci-root-password
+          MARIADB_DATABASE: scribe_ci
+          MARIADB_USER: scribe_ci
+          MARIADB_PASSWORD: ci-scribe-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_NAME: scribe_ci
+      DB_USER: scribe_ci
+      DB_PASSWORD: ci-scribe-password
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,6 +44,12 @@ jobs:
       - run: npm run typecheck
       - run: npm run build:web
       - run: npm ci
+        working-directory: server
+      - name: Préparer la base Scribe pour le CI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mariadb-client
+          mariadb --host=127.0.0.1 --user="$DB_USER" --password="$DB_PASSWORD" "$DB_NAME" < sql/schema.sql
         working-directory: server
       - run: npm test
         working-directory: server

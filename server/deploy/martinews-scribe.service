@@ -1,0 +1,23 @@
+[Unit]
+Description=Martinews Scribe API
+After=network-online.target mariadb.service
+Wants=network-online.target
+Requires=mariadb.service
+
+[Service]
+Type=simple
+User=scribe
+Group=scribe
+WorkingDirectory=/opt/martinews-scribe/server
+EnvironmentFile=/etc/martinews-scribe.env
+ExecStart=/usr/bin/node --env-file=/etc/martinews-scribe.env /opt/martinews-scribe/server/src/index.js
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/martinews-scribe
+
+[Install]
+WantedBy=multi-user.target

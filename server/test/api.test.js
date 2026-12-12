@@ -16,7 +16,7 @@ after(async () => { await pool.end(); });
 // Identifiants uniques par exécution : la suite peut tourner plusieurs fois sur la même base
 // sans collision sur les feuilles (ni faux échec, ni blocage en sortie).
 const RUN = Date.now().toString(36);
-const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
+const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_E = `E${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
 
 // --- DOCX minimal (ZIP stocké, construit à la main : pas de dépendance zip) ---
 const CRC_TABLE = (() => {
@@ -358,15 +358,15 @@ test("partages : collaboration et correction distingués ; suppression d'un fich
     return { status: r.status, body: await r.text().then((t) => { try { return JSON.parse(t); } catch { return t; } }) };
   };
   try {
-    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_D, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_E, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
     const [lea, hugo] = ws.users;
     const login = async (user, code) => {
-      const first = (await j("POST", "/login", { sheet: SHEET_D, user: user.user, secret: code })).body;
+      const first = (await j("POST", "/login", { sheet: SHEET_E, user: user.user, secret: code })).body;
       await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
-      return (await j("POST", "/login", { sheet: SHEET_D, user: user.user, secret: "nouveaumdp1" })).body.token;
+      return (await j("POST", "/login", { sheet: SHEET_E, user: user.user, secret: "nouveaumdp1" })).body.token;
     };
     const tLea = await login(lea, lea.code), tHugo = await login(hugo, hugo.code);
-    const tProf = (await j("POST", "/login", { sheet: SHEET_D, user: "prof", secret: "12345678" })).body.token;
+    const tProf = (await j("POST", "/login", { sheet: SHEET_E, user: "prof", secret: "12345678" })).body.token;
     const docx = minimalDocx("Devoir");
     const sharesOf = async (tok) => (await j("GET", "/shares", undefined, tok)).body;
 

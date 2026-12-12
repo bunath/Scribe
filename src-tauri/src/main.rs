@@ -22,10 +22,14 @@ fn restart_app(app: AppHandle) {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let open = MenuItem::with_id(app, "open", "Ouvrir Martinews Scribe", true, None::<&str>)?;
+            let open =
+                MenuItem::with_id(app, "open", "Ouvrir Martinews Scribe", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quitter complètement", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
-            let icon = app.default_window_icon().cloned().expect("icône de fenêtre manquante");
+            let icon = app
+                .default_window_icon()
+                .cloned()
+                .expect("icône de fenêtre manquante");
             let tray = TrayIconBuilder::new()
                 .icon(icon)
                 .tooltip("Martinews Scribe — transferts en arrière-plan")
@@ -36,7 +40,14 @@ fn main() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
                         show_main_window(tray.app_handle());
                     }
                 })

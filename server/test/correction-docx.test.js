@@ -22,7 +22,7 @@ const SHEET = `CD${RUN}`;
 // Couvre en plus les trajets que le test #6 ne couvrait pas : lecture du
 // DOCX soumis par l'enseignant via ?share= (chemin de l'éditeur),
 // refus puis renvoi, .DOCX en majuscules, fichier dans un sous-dossier,
-// et relecture de la copie figée après suppression de la source.
+// et retrait de la soumission quand la source est supprimée.
 test("correction DOCX : envoi, ouverture enseignant, refus/renvoi, acceptation", async () => {
   const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
   const j = async (m, u, body, tok, raw) => {
@@ -92,12 +92,14 @@ test("correction DOCX : envoi, ouverture enseignant, refus/renvoi, acceptation",
     assert.equal((await j("GET", `/correction?share=${byPath["DEVOIR2.DOCX"].id}`, undefined, t)).body.status, "submitted");
 
     // Une fois la correction en attente (pending), l'élève peut supprimer sa
-    // source : l'enseignant relit toujours la copie figée via le partage.
+    // source : la soumission est retirée avec le fichier, l'enseignant ne
+    // voit plus le document supprimé (ni sa copie figée).
     assert.equal((await j("PUT", `/correction?share=${byPath["DEVOIR2.DOCX"].id}`, { submitted: submittedJson, corrected: correctedJson }, at)).status, 200);
     assert.equal((await j("DELETE", "/file?path=DEVOIR2.DOCX", undefined, t)).status, 200);
+    const afterDelete = (await j("GET", "/shares", undefined, at)).body.incoming;
+    assert.ok(!afterDelete.some((s) => s.path === "DEVOIR2.DOCX"), "la soumission est retirée avec le fichier");
     const readSnap = await getBytes(`/file?share=${byPath["DEVOIR2.DOCX"].id}`, at);
-    assert.equal(readSnap.status, 200);
-    assert.equal(readSnap.bytes.toString("latin1"), "PK\x03\x04MAJUSCULES");
+    assert.equal(readSnap.status, 404);
 
     // Acceptation du premier DOCX : sans Content-Type DOCX, le serveur valide
     // la signature PK ; un corps non DOCX reste refusé.

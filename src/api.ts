@@ -277,7 +277,7 @@ export const A = {
   size: (l: Loc) => call<{ size: number; files: number }>("GET", `/size?${qs(l)}`),
   mkdir: (l: Loc) => call("POST", `/mkdir?${qs(l)}`, {}),
   move: (l: Loc, to: string) => call("POST", `/move?${qs(l)}`, { to }),
-  del: (l: Loc) => call("DELETE", `/file?${qs(l)}`),
+  del: (l: Loc) => call<{ ok: boolean; withdrawnShares?: number }>("DELETE", `/file?${qs(l)}`),
   read: async (l: Loc) => {
     const value = await call<unknown>("GET", `/file?${qs(l)}`);
     return typeof value === "string" ? value : JSON.stringify(value);

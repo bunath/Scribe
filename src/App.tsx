@@ -10,14 +10,15 @@ type Tab = "me" | "shared" | "incoming" | "corrections" | "admin" | "downloads";
 type ServerStatus = "checking" | "online" | "offline";
 export type Open = { loc: Loc; name: string; canWrite: boolean; ownerName?: string };
 
-/** Le premier écran utile (login ou app) apparaît dès que React est monté,
- *  sans attendre le réseau : la vérification du serveur et la restauration
- *  de session continuent en arrière-plan et basculent vers l'app ou l'état
- *  hors ligne quand elles se terminent. Il n'y a plus d'écran de démarrage
- *  bloquant : le splash (anciennement StartupScreen) a été supprimé car il
- *  restait affiché pendant toute la vérification et donnait l'impression
- *  d'un démarrage long, alors que le blocage venait du chargement et du
- *  réseau derrière lui. */
+/** Premier écran utile dès que React est monté (voir Pieride) : ni le
+ *  serveur ni la session ne bloquent l'affichage. La vérification du
+ *  serveur et la restauration de session continuent en arrière-plan et
+ *  basculent vers l'app, le login ou l'état hors ligne quand elles se
+ *  terminent. Il n'y a plus d'écran de démarrage bloquant : l'ancien
+ *  StartupScreen restait affiché pendant toute la vérification et donnait
+ *  l'impression d'un démarrage long, alors que le blocage venait du réseau
+ *  derrière lui. Avant React, c'est le pré-démarrage léger de index.html
+ *  (sans asset, peint immédiatement) qui s'affiche — jamais un écran noir. */
 const BOOT_DELAY_MS = 120;
 
 const WordCanvasEditor = lazy(() => import("./WordCanvasEditor"));

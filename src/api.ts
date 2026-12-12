@@ -1,10 +1,21 @@
 // Client Scribe : l'adresse du serveur vient de la configuration de publication, jamais de l'écran de connexion.
 export type Me = { sheet: string; id: string; role: "admin" | "user"; name: string; sheetName: string; mustReset: boolean };
 export type Entry = { name: string; type: "file" | "dir"; size?: number; mtime: number };
-export type Share = { id: string; name: string; path: string; owner: string; ownerName: string; with: string[]; mode: "view" | "edit"; toTeacher: boolean; createdAt: number; correction: { at: number; status: string } | null };
+export type CorrectionInfo = { at: number; status: string; comment?: string };
+export type Correction = { submitted: string; corrected: string; at: number; status: string; comment?: string };
+export type Share = { id: string; name: string; path: string; owner: string; ownerName: string; with: string[]; mode: "view" | "edit"; toTeacher: boolean; createdAt: number; sourceDeleted: boolean; hasSnapshot: boolean; submission: { at: number; size: number } | null; correction: CorrectionInfo | null };
 /** Où se trouve un fichier : mon dossier, le dossier partagé, ou un document partagé avec moi. */
 export type Loc = { scope?: "me" | "shared"; path?: string; share?: string; asset?: string };
 export type Version = { at: number; by: string; userId: string; role: string; size: number };
+/** Collaboration (issue #4) : qui est présent sur un document et qui détient le verrou d'édition. */
+export type PresenceUser = { userId: string; name: string; role: string; mode: "edit" | "view" | "correction"; since: number };
+export type PresenceLock = { userId: string; name: string; role: string; since: number; expiresAt: number } | null;
+export type PresenceInfo = { lock: PresenceLock; editors: PresenceUser[]; viewers: PresenceUser[]; correctors: PresenceUser[]; holdsLock: boolean; myMode: "edit" | "view" | "correction" | null };
+export type FileInfo = { exists: boolean; mtime: number; size: number; canWrite: boolean };
+/** Détails d'un refus serveur (conflit de collaboration) : code "locked" ou "conflict". */
+export type ScribeErrorDetails = { code?: string; holder?: { userId: string; name: string; role: string; since: number; expiresAt: number }; currentMtime?: number };
+
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 declare global { interface Window { SCRIBE_CONFIG?: { api: string } } }
 export const apiBase = () => (window.SCRIBE_CONFIG?.api || "https://nath.tailffd3b0.ts.net:10000/api").replace(/\/+$/, "");
@@ -43,7 +54,7 @@ async function call<T>(method: string, url: string, body?: unknown, raw?: BodyIn
     const payload = ct.includes("json") ? await res.json() : await res.text();
     if (!res.ok) {
       const error = new Error((payload as { error?: string })?.error || `Erreur ${res.status}`);
-      Object.assign(error, { scribeHttpError: true, status: res.status });
+      Object.assign(error, { scribeHttpError: true, status: res.status, details: (payload as { details?: ScribeErrorDetails })?.details });
       throw error;
     }
     return payload as T;
@@ -159,6 +170,67 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
   onProgress(100);
 }
 
+const DOWNLOAD_CHUNK = 4 * 1024 * 1024;
+
+/**
+ * Téléchargement reprenable par morceaux (en-tête Range, issue #3 « export reprise »).
+ * Le serveur sert GET /file via sendFile, qui gère Range. Chaque morceau est
+ * re-demandé jusqu'à 4 fois en cas de coupure, puis le téléchargement reprend
+ * au dernier morceau validé au lieu de repartir de zéro. Si le serveur ne
+ * gère pas Range (réponse 200 au lieu de 206), le corps reçu vaut pour tout
+ * le fichier. Si la taille est inconnue, on retombe sur un téléchargement
+ * simple en une fois.
+ */
+export async function downloadResumable(url: string, onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<Blob> {
+  const failIfAborted = () => { if (signal?.aborted) throw new Error("Téléchargement interrompu"); };
+  const fetchOnce = (init: RequestInit) => fetch(url, { ...init, signal });
+  let size: number | null = null;
+  try {
+    const head = await fetchOnce({ method: "HEAD" });
+    if (head.ok) {
+      const length = Number(head.headers.get("content-length"));
+      if (Number.isSafeInteger(length) && length >= 0) size = length;
+    }
+  } catch { /* taille inconnue : on tente quand même le téléchargement simple */ }
+  failIfAborted();
+  if (size === null || size === 0) {
+    const res = await fetchOnce({});
+    if (!res.ok) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
+    onProgress?.(100);
+    return await res.blob();
+  }
+  const parts: BlobPart[] = [];
+  let offset = 0;
+  while (offset < size) {
+    failIfAborted();
+    const end = Math.min(size, offset + DOWNLOAD_CHUNK);
+    let attempt = 0;
+    for (;;) {
+      try {
+        const res = await fetchOnce({ headers: { Range: `bytes=${offset}-${end - 1}` } });
+        if (res.status === 200 && offset === 0) {
+          // Le serveur ignore Range : le corps est le fichier entier.
+          onProgress?.(100);
+          return await res.blob();
+        }
+        if (res.status === 416) throw new Error("Le serveur ne peut pas reprendre ce téléchargement. Réessaie depuis le début.");
+        if (!res.ok || res.status !== 206) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
+        const chunk = await res.arrayBuffer();
+        if (chunk.byteLength !== end - offset) throw new Error("Morceau incomplet reçu du serveur");
+        parts.push(chunk);
+        offset = end;
+        onProgress?.(Math.floor(offset / size * 100));
+        break;
+      } catch (e) {
+        failIfAborted();
+        if (++attempt > 4) throw e;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, attempt * 800)));
+      }
+    }
+  }
+  return new Blob(parts);
+}
+
 export const A = {
   health: async () => {
     const controller = new AbortController();
@@ -196,26 +268,45 @@ export const A = {
     return typeof value === "string" ? value : JSON.stringify(value);
   },
   readBytes: (l: Loc) => callBytes(`/file?${qs(l)}`),
-  write: (l: Loc, data: BodyInit, snap = false) => call("PUT", `/file?${qs(l, snap ? { snap: "1" } : {})}`, undefined, data),
+  write: (l: Loc, data: BodyInit, snap = false, opts?: { baseMtime?: number }) =>
+    call<{ ok: boolean; mtime: number; size: number }>("PUT", `/file?${qs(l, { ...(snap ? { snap: "1" } : {}), ...(opts?.baseMtime != null ? { baseMtime: String(opts.baseMtime) } : {}) })}`, undefined, data),
   writeWithProgress,
   uploadFile,
+  downloadResumable,
   /** Ticket de média temporaire : le jeton de session reste dans l'en-tête Authorization. */
   fileUrl: async (l: Loc) => {
     const { ticket } = await call<{ ticket: string }>("POST", `/media-ticket?${qs(l)}`, {});
     return `${apiBase()}/file?${qs(l, { ticket })}`;
   },
   versions: (l: Loc) => call<Version[]>("GET", `/versions?${qs(l)}`),
+  /** Version chargée : la sauvegarde est refusée si le fichier a changé depuis (409 conflit). */
+  fileInfo: (l: Loc) => call<FileInfo>("GET", `/file-info?${qs(l)}`),
+  /** Présence + verrou d'édition (issue #4). En mode edit, 409 si un autre utilisateur détient le verrou. */
+  presence: (l: Loc, mode: "edit" | "view" | "correction", baseMtime?: number) =>
+    call<PresenceInfo>("POST", `/presence?${qs(l)}`, { mode, ...(baseMtime != null ? { baseMtime } : {}) }),
+  getPresence: (l: Loc) => call<PresenceInfo>("GET", `/presence?${qs(l)}`),
+  presenceHeartbeat: (l: Loc) => call<PresenceInfo>("POST", `/presence/heartbeat?${qs(l)}`, {}),
+  presenceLeave: (l: Loc) => call("POST", `/presence/leave?${qs(l)}`, {}),
   version: async (l: Loc, v: number) => {
     const value = await call<unknown>("GET", `/version?${qs(l, { v: String(v) })}`);
     return typeof value === "string" ? value : JSON.stringify(value);
   },
   versionBytes: (l: Loc, v: number) => callBytes(`/version?${qs(l, { v: String(v) })}`),
   shares: () => call<{ incoming: Share[]; outgoing: Share[] }>("GET", "/shares"),
-  share: (path: string, withUsers: string[], toTeacher: boolean, mode: "view" | "edit") => call<{ ok: boolean; id: string }>("POST", "/shares", { path, withUsers, toTeacher, mode }),
-  correction: (id: string) => call<{ base: string; html: string; at: number; status: string } | null>("GET", `/correction?share=${id}`),
-  saveCorrection: (id: string, html: string, base: string) => call("PUT", `/correction?share=${id}`, { html, base }),
+  share: (path: string, withUsers: string[], toTeacher: boolean, mode: "view" | "edit", resend = false) => call<{ ok: boolean; id: string }>("POST", "/shares", { path, withUsers, toTeacher, mode, resend }),
+  /** Lecture avec normalisation des anciens champs base/html (serveurs antérieurs). */
+  correction: async (id: string) => {
+    const c = await call<{ submitted?: string; corrected?: string; base?: string; html?: string; at: number; status: string; comment?: string } | null>("GET", `/correction?share=${id}`);
+    if (!c) return null;
+    return { submitted: c.submitted ?? c.base ?? "", corrected: c.corrected ?? c.html ?? "", at: c.at, status: c.status, ...(c.comment ? { comment: c.comment } : {}) } as Correction;
+  },
+  saveCorrection: (id: string, corrected: string, submitted: string) => call("PUT", `/correction?share=${id}`, { corrected, submitted }),
+  rejectCorrection: (id: string, comment: string) => call("POST", `/correction/reject?share=${id}`, { comment }),
+  withdrawShare: (id: string) => call("DELETE", `/shares/${id}`),
   acceptCorrection: (id: string, docx?: Blob) => docx
-    ? call("POST", `/correction/accept?share=${id}`, undefined, docx, 30_000)
+    // Le Content-Type doit être exactement celui du DOCX : un Blob exporté
+    // sans type n'envoyait aucun Content-Type et l'acceptation échouait.
+    ? call("POST", `/correction/accept?share=${id}`, undefined, new Blob([docx], { type: DOCX_MIME }), 30_000)
     : call("POST", `/correction/accept?share=${id}`, {}),
   adminUsers: () => call<{ id: string; name: string; pending: boolean }[]>("GET", "/admin/users"),
   regenerate: (ids: string[]) => call<{ users: Code[] }>("POST", "/admin/regenerate", { ids }),

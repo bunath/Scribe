@@ -5,8 +5,9 @@ import type { Open } from "./App";
 import ShareDialog from "./ShareDialog";
 import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, isWordDocument, join, parent } from "./util";
 import { createBlankWordDocument, importHtmlToWordDocument, wordDocumentToDocx } from "./word-document";
-import { beginTransfer, clearTransfer, getTransferSnapshot, markTransfer, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
-import { filesFromSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
+import { beginTransfer, clearTransfer, getTransferSnapshot, markTransfer, markTransferFileComplete, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
+import { filesFromSavedSource, forgetSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
+import { formatSkippedNotice } from "./transfer-errors";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
@@ -97,7 +98,14 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
     const key = `${scope}:${path}`;
     setFolderSizeLoading((current) => ({ ...current, [key]: true }));
     try { const result = await A.size({ scope, path }); setFolderSizes((current) => ({ ...current, [key]: result })); }
-    catch (e) { setErr((e as Error).message); }
+    catch (e) {
+      const err = e as Error & { status?: number };
+      // 404 sans message du serveur = route absente : le serveur déployé est plus ancien que le front.
+      // « Dossier introuvable » (dossier supprimé entre-temps) est conservé tel quel.
+      setErr(err.status === 404 && err.message === "Erreur 404"
+        ? "Le serveur Scribe ne connaît pas la taille des dossiers : mets-le à jour puis redémarre-le."
+        : err.message);
+    }
     finally { setFolderSizeLoading((current) => ({ ...current, [key]: false })); }
   };
 
@@ -112,7 +120,8 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
     const mode = selected.some((file) => !!(file as File & { webkitRelativePath?: string }).webkitRelativePath) ? "folder" : "files";
     beginTransfer({ scope, dir, mode, total: selected.length, totalBytes, name: selected.length > 1 ? `${selected.length} fichiers` : selected[0].name, sourceId });
     const controller = new AbortController(); uploadAbort.current = controller; setTransferController(controller);
-    let completedBytes = 0, succeeded = 0, paused = false;
+    let completedBytes = 0, succeeded = 0, alreadyDone = 0, paused = false;
+    const alreadySent = new Set(getTransferSnapshot()?.completedPaths || []);
     const failures: string[] = [];
     const conversionLimit = 20 * 1024 * 1024;
     for (let index = 0; index < selected.length; index++) {
@@ -130,6 +139,13 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         const next = { index, total: selected.length, name: relativePath, phase: label, percent: pct, bytesDone: Math.min(totalBytes, completedBytes + f.size * (pct || 0) / 100), totalBytes };
         setProgress(next); updateTransfer(next);
       };
+      // Fichier déjà entièrement envoyé avant l'interruption : la reprise
+      // l'ignore au lieu de le renvoyer (voir transfer-store, completedPaths).
+      if (alreadySent.has(relativePath)) {
+        setFileProgress(100, "Déjà envoyé");
+        completedBytes += f.size; succeeded++; alreadyDone++;
+        continue;
+      }
       try {
         if ((["html", "htm"].includes(e) || e === "txt") && f.size <= conversionLimit) {
           setFileProgress(null, "Lecture du texte…");
@@ -143,6 +159,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         }
         setFileProgress(0);
         await A.uploadFile({ scope, path }, source, (percent) => setFileProgress(percent), controller.signal);
+        markTransferFileComplete(relativePath);
         succeeded++;
       } catch (e) {
         if (controller.signal.aborted) { paused = true; break; }
@@ -165,7 +182,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
       }
     } else {
       const remaining = selected.length - succeeded - failures.length;
-      if (succeeded) setNotice(`${succeeded} fichier${succeeded > 1 ? "s" : ""} importé${succeeded > 1 ? "s" : ""} ✓${remaining ? ` · ${remaining} non commencé(s)` : ""}`);
+      if (succeeded) setNotice(`${succeeded} fichier${succeeded > 1 ? "s" : ""} importé${succeeded > 1 ? "s" : ""} ✓${alreadyDone ? ` · ${alreadyDone} déjà importé${alreadyDone > 1 ? "s" : ""} avant l'interruption` : ""}${remaining ? ` · ${remaining} non commencé(s)` : ""}`);
       if (failures.length) setErr(`Import incomplet : ${failures.slice(0, 3).join(" · ")}${failures.length > 3 ? ` · et ${failures.length - 3} autre(s)` : ""}`);
       const current = getTransferSnapshot();
       if (current) {
@@ -180,13 +197,23 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
 
   const chooseFiles = async () => {
     if (!supportsPersistentFilePicker()) { input.current?.click(); return; }
-    try { const picked = await pickFiles(); setSavedSource(picked.source); await upload(picked.files, picked.source.id); }
+    try {
+      const picked = await pickFiles();
+      setSavedSource(picked.source);
+      await upload(picked.files, picked.source.id);
+      if (picked.skipped.length) setNotice((prev) => [prev, formatSkippedNotice(picked.skipped)].filter(Boolean).join(" · "));
+    }
     catch (e) { if ((e as Error).name !== "AbortError") setErr(`Sélection impossible : ${(e as Error).message}`); }
   };
 
   const chooseFolder = async () => {
     if (!supportsPersistentFolderPicker()) { folderInput.current?.click(); return; }
-    try { const picked = await pickFolder(); setSavedSource(picked.source); await upload(picked.files, picked.source.id); }
+    try {
+      const picked = await pickFolder();
+      setSavedSource(picked.source);
+      await upload(picked.files, picked.source.id);
+      if (picked.skipped.length) setNotice((prev) => [prev, formatSkippedNotice(picked.skipped)].filter(Boolean).join(" · "));
+    }
     catch (e) { if ((e as Error).name !== "AbortError") setErr(`Sélection impossible : ${(e as Error).message}`); }
   };
 
@@ -206,8 +233,19 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
       setSavedSourcePermission(permission);
       if (permission !== "granted") { setErr("Autorise l’accès aux fichiers dans la fenêtre du navigateur, puis réessaie."); return; }
       const files = await filesFromSavedSource(source);
-      if (!files.length) throw new Error("Les fichiers choisis ne sont plus disponibles.");
-      await upload(files, source.id);
+      if (!files.files.length) {
+        if (files.allDead) {
+          // Plus aucun handle ne pointe vers un fichier existant : on oublie
+          // cette source morte pour que la bannière propose de rechoisir les
+          // fichiers une fois, au lieu d'afficher l'erreur brute du navigateur.
+          await forgetSavedSource(source.id);
+          setSavedSource(null); setSavedSourcePermission("missing");
+          throw new Error("Les fichiers choisis ont été déplacés, renommés ou supprimés depuis la sélection. Choisis-les de nouveau pour réactiver la reprise.");
+        }
+        throw new Error("Les fichiers choisis ne sont plus disponibles.");
+      }
+      await upload(files.files, source.id);
+      if (files.skipped.length) setNotice((prev) => [prev, formatSkippedNotice(files.skipped)].filter(Boolean).join(" · "));
     } catch (e) { setErr(`Reprise impossible : ${(e as Error).message}`); }
   };
 
@@ -232,10 +270,24 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const sendCorrection = async (path: string) => {
     try {
       const previous = (await A.shares()).outgoing.find((s) => s.path === path);
-      await A.share(path, previous?.with || [], true, previous?.mode || "view");
+      await A.share(path, previous?.with || [], true, previous?.mode || "view", true);
       setNotice("Document envoyé à l’enseignant pour correction ✓");
       await refresh();
     } catch (e) { setErr((e as Error).message); }
+  };
+
+  const removeEntry = async (entry: Entry, path: string) => {
+    // Une soumission en correction non traitée bloque la suppression côté serveur ;
+    // on l'explique ici avant même la confirmation.
+    if (me.role === "user" && scope === "me") {
+      try {
+        const outgoing = (await A.shares()).outgoing;
+        const blocking = outgoing.find((s) => s.toTeacher && (s.path === path || s.path.startsWith(`${path}/`)) &&
+          (!s.correction || s.correction.status === "submitted"));
+        if (blocking) { setErr("Ce document a été envoyé en correction et n'a pas encore été traité. Demande à ton enseignant de traiter ou de retirer la soumission avant de supprimer le fichier."); return; }
+      } catch { /* la vérification serveur reste le garde-fou */ }
+    }
+    if (confirm(`Supprimer « ${entry.name} » ?`)) void run(() => A.del({ scope, path }));
   };
 
   const filtered = useMemo(() => list.filter((e) => e.name.toLocaleLowerCase("fr").includes(query.toLocaleLowerCase("fr"))), [list, query]);
@@ -299,7 +351,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
                 <div className="file-action-popover">
                   {shareable && <button onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); setSharing(path); }}><Share2 size={15} />Partager</button>}
                   {canWrite && <button onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); const n = prompt("Nouveau nom ou chemin", path); if (n && n !== path) void run(() => A.move({ scope, path }, n)); }}>↗ Renommer</button>}
-                  {canWrite && <button className="delete-action" onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); if (confirm(`Supprimer « ${entry.name} » ?`)) void run(() => A.del({ scope, path })); }}><Trash2 size={15} />Supprimer</button>}
+                  {canWrite && <button className="delete-action" onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); void removeEntry(entry, path); }}><Trash2 size={15} />Supprimer</button>}
                 </div>
               </details>}
             </div>

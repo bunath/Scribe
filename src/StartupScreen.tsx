@@ -12,8 +12,24 @@ export default function StartupScreen({ stage }: Props) {
   const [videoFailed, setVideoFailed] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   useEffect(() => {
-    const timer = window.setTimeout(() => setVideoReady(true), 180);
-    return () => window.clearTimeout(timer);
+    // Issue #2 : la vidéo (2,6 Mo) ne fait pas partie du chemin critique.
+    // Elle ne se monte qu'une fois le navigateur inactif (repli : 3 s),
+    // jamais en économie de données ou sur une connexion 2G. En attendant,
+    // le dégradé CSS et le poster restent affichés — et sur un démarrage
+    // rapide, l'écran disparaît avant même que la vidéo ne soit demandée.
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (connection?.saveData || (connection?.effectiveType && ["slow-2g", "2g"].includes(connection.effectiveType))) return;
+    let idleId: number | undefined;
+    let fallback: number | undefined;
+    if (typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(() => setVideoReady(true), { timeout: 3_000 });
+    } else {
+      fallback = window.setTimeout(() => setVideoReady(true), 3_000);
+    }
+    return () => {
+      if (idleId !== undefined) window.cancelIdleCallback?.(idleId);
+      if (fallback !== undefined) window.clearTimeout(fallback);
+    };
   }, []);
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 

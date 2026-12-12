@@ -23,7 +23,17 @@ export default function SharedWithMe({ onOpen }: { onOpen: (o: Open) => void }) 
     loc: { share: share.id },
     name: share.path.split("/").pop() || share.name,
     canWrite,
+    ownerName: share.ownerName,
   });
+
+  const correctionBadge = (share: Share) => {
+    const c = share.correction;
+    if (!c) return <span className="shared-date"><Clock3 size={14} />{fmtDate(share.createdAt)}</span>;
+    if (c.status === "pending") return <span className="shared-correction pending"><AlertCircle size={14} /> Correction à relire</span>;
+    if (c.status === "accepted") return <span className="shared-correction done"><Check size={14} /> Corrigé</span>;
+    if (c.status === "rejected") return <span className="shared-correction pending"><AlertCircle size={14} /> Refusé{c.comment ? ` : ${c.comment}` : ""}</span>;
+    return <span className="shared-date"><Clock3 size={14} /> Envoyé — en attente</span>;
+  };
 
   return (
     <div className="shared-page">
@@ -52,7 +62,7 @@ export default function SharedWithMe({ onOpen }: { onOpen: (o: Open) => void }) 
           : shares?.incoming.length ? <div className="shared-list">
             {shares.incoming.map((share) => <button className="shared-card" key={share.id} onClick={() => open(share, share.mode === "edit")}>
               <span className="shared-file-icon"><FileText size={19} /></span>
-              <span className="shared-card-main"><b>{share.name}</b><small>Partagé par <strong>{share.ownerName}</strong></small></span>
+              <span className="shared-card-main"><b>{share.name}</b><small>Partagé par <strong>{share.ownerName}</strong>{share.sourceDeleted ? " · source supprimée — copie figée" : ""}</small></span>
               <span className={`shared-permission ${share.mode === "edit" ? "editable" : "readonly"}`}>{share.mode === "edit" ? <><PencilLine size={13} /> Modification</> : <><ShieldCheck size={13} /> Lecture seule</>}</span>
               <span className="shared-date"><Clock3 size={14} />{fmtDate(share.createdAt)}</span>
               <ArrowUpRight className="shared-open-icon" size={17} />
@@ -69,12 +79,10 @@ export default function SharedWithMe({ onOpen }: { onOpen: (o: Open) => void }) 
         {loading && !shares ? <div className="shared-loading"><LoaderCircle className="spin" size={19} /> Chargement…</div>
           : error && !shares ? <div className="shared-empty"><span><AlertCircle size={21} /></span><div><b>Chargement impossible</b><p>Réessaie quand la connexion sera rétablie.</p></div></div>
           : shares?.outgoing.length ? <div className="shared-list">
-            {shares.outgoing.map((share) => <button className="shared-card" key={share.id} onClick={() => open(share, true)}>
+            {shares.outgoing.map((share) => <button className="shared-card" key={share.id} onClick={() => open(share, !share.sourceDeleted)}>
               <span className="shared-file-icon sent-file"><FileText size={19} /></span>
-              <span className="shared-card-main"><b>{share.name}</b><small>{share.with.length} personne{share.with.length !== 1 ? "s" : ""}{share.toTeacher ? " · enseignant" : ""} · {share.mode === "edit" ? "modification autorisée" : "lecture seule"}</small></span>
-              {share.correction?.status === "pending" ? <span className="shared-correction pending"><AlertCircle size={14} /> Correction à relire</span>
-                : share.correction ? <span className="shared-correction done"><Check size={14} /> Corrigé</span>
-                  : <span className="shared-date"><Clock3 size={14} />{fmtDate(share.createdAt)}</span>}
+              <span className="shared-card-main"><b>{share.name}</b><small>{share.with.length} personne{share.with.length !== 1 ? "s" : ""}{share.toTeacher ? " · enseignant" : ""} · {share.mode === "edit" ? "modification autorisée" : "lecture seule"}{share.sourceDeleted ? " · source supprimée — copie figée chez l'enseignant" : ""}</small></span>
+              {correctionBadge(share)}
               <ArrowUpRight className="shared-open-icon" size={17} />
             </button>)}
           </div> : <div className="shared-empty"><span><Send size={20} /></span><div><b>Tu n’as encore rien partagé</b><p>Utilise l’action « Partager » sur un document pour collaborer avec ta feuille.</p></div></div>}

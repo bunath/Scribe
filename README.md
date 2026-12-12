@@ -16,7 +16,7 @@ server/      serveur Node : comptes, fichiers, partages, corrections, mails Brev
 
 Voir [server/README.md](server/README.md). L’URL configurée est `https://nath.tailffd3b0.ts.net:10000/api`; le Funnel existant de Presence sur le port `443` reste indépendant.
 Les données sont rangées dans `DATA_DIR/Scribe/<feuille>/<personne>/…` avec un dossier `shared/` par feuille.
-Le tronc commun est collaboratif par défaut ; l’enseignant peut restreindre des sous-dossiers. Les écritures simultanées d’un même document doivent encore recevoir un verrou ou une fusion avant une coédition en direct sûre.
+Le tronc commun est collaboratif par défaut ; l’enseignant peut restreindre des sous-dossiers. Les documents WordScribe s’ouvrent avec un verrou d’édition à bail (une seule personne modifie à la fois, les autres voient qui modifie) et une sauvegarde conditionnée à la version chargée : en cas de conflit, l’éditeur propose de recharger, d’enregistrer une copie ou de comparer l’historique. La coédition en direct avec curseurs n’existe pas encore.
 
 ## Site web
 `npm ci && npm run build:web` régénère `docs/` depuis `public/` et `src/`. L’adresse de l’API est configurée dans `public/config.js`.

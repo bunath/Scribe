@@ -10,6 +10,10 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import mysql from "mysql2/promise";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import {
+  acquireLock, checkSave, createCollabStore, docKey,
+  heartbeatLock, leavePresence, listPresence, liveLock, pruneExpired, touchPresence,
+} from "./collab.js";
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -18,6 +22,28 @@ const PRESENCE_API_URL = process.env.PRESENCE_API_URL || "http://127.0.0.1:5100/
 const ROOT = path.join(DATA, "Scribe");
 fs.mkdirSync(ROOT, { recursive: true });
 const UPLOADS = path.join(DATA, ".uploads");
+// Copies figées des soumissions en correction : un dossier par partage, sous le dossier de la feuille.
+// La copie ne dépend plus du fichier vivant : suppression, renommage ou remplacement de la source
+// ne font plus disparaître le document à corriger.
+const SUBMISSIONS = ".submissions";
+const MAX_SUBMISSION_SNAPSHOT_BYTES = 20 * 1024 * 1024;
+const submissionDir = (sheet, shareId) => path.join(sheetDir(sheet), SUBMISSIONS, shareId);
+const submissionFile = (sheet, share) => (share?.submission?.file ? path.join(submissionDir(sheet, share.id), share.submission.file) : null);
+function takeSubmissionSnapshot(sheet, share, liveAbs) {
+  const at = Date.now();
+  const stat = fs.statSync(liveAbs);
+  // Au-delà du plafond, l'envoi reste possible mais sans copie figée (comportement historique).
+  if (stat.size > MAX_SUBMISSION_SNAPSHOT_BYTES) return { at, size: stat.size, file: null, snapshotMissing: "too-large" };
+  const dir = submissionDir(sheet, share.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.basename(share.path);
+  fs.copyFileSync(liveAbs, path.join(dir, file));
+  fs.chmodSync(path.join(dir, file), 0o600);
+  return { at, size: stat.size, file };
+}
+function removeSubmissionSnapshot(sheet, share) {
+  fs.rmSync(submissionDir(sheet, share.id), { recursive: true, force: true });
+}
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 200 * 1024 ** 3);
 const MIN_FREE_BYTES = Number(process.env.MIN_FREE_BYTES || 2 * 1024 ** 3);
 const HISTORY_DAYS = 21;
@@ -110,7 +136,14 @@ function throttle(key) {
 
 const app = express();
 app.use(cors({ origin: process.env.CORS_ORIGINS && process.env.CORS_ORIGINS !== "*" ? process.env.CORS_ORIGINS.split(",") : true }));
-app.use(express.json({ limit: "2mb" }));
+const jsonBody = express.json({ limit: "2mb" });
+app.use((req, res, next) => {
+  // PUT /api/correction a son propre parseur JSON (voir plus bas) : la
+  // correction envoie deux copies du document sérialisé (base + html), et un
+  // DOCX avec images dépasse vite la limite globale de 2 Mo.
+  if (req.method === "PUT" && req.path === "/api/correction") return next();
+  return jsonBody(req, res, next);
+});
 app.disable("x-powered-by");
 app.use((_req, res, next) => { res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("Referrer-Policy", "no-referrer"); next(); });
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -299,10 +332,18 @@ function target(req, suppliedQuery) {
     if (q.asset) {
       if (!isVideoProject(s.path) || String(q.asset).includes("/") || String(q.asset).includes("\\")) throw fail(400, "Pièce jointe invalide");
       const base = path.join(sd, s.owner), rel = `${s.path}.assets/${String(q.asset)}`;
-      return { abs: safeJoin(base, rel), owner: s.owner, rel, share: s,
+      return { abs: safeJoin(base, rel), owner: s.owner, rel, share: s, fromSnapshot: false,
         canWrite: isOwner || (invited && s.mode === "edit" && isWordDoc(s.path)), base };
     }
-    return { abs: safeJoin(path.join(sd, s.owner), s.path), owner: s.owner, rel: s.path, share: s,
+    // Source supprimée mais copie figée disponible : le partage se résout sur la copie.
+    // Les écritures directes sur une copie figée sont refusées par les routes concernées.
+    const liveAbs = safeJoin(path.join(sd, s.owner), s.path);
+    let abs = liveAbs, fromSnapshot = false;
+    if (!fs.existsSync(liveAbs)) {
+      const snap = submissionFile(sheet, s);
+      if (snap && fs.existsSync(snap)) { abs = snap; fromSnapshot = true; }
+    }
+    return { abs, owner: s.owner, rel: s.path, share: s, fromSnapshot,
       canWrite: isOwner || (invited && s.mode === "edit" && isWordDocument(s.path)), base: path.join(sd, s.owner) };
   }
   const rel = String(q.path || "");
@@ -331,6 +372,27 @@ const isSheet = (p) => p.endsWith(".sheet.json");
 const isVideoProject = (p) => p.endsWith(".video.json");
 const isVersionable = (p) => isDoc(p) || isWordDocument(p) || isSheet(p) || isVideoProject(p) || p.endsWith(".slides.json") || p.endsWith(".canvas.json");
 const isCollaborative = (p) => isWordDocument(p);
+
+// États de correction : submitted (envoyé, pas encore traité) → pending (corrigé, en attente de l'élève)
+// → accepted | rejected. Les champs historiques base/html sont relus (compatibilité) mais ne sont plus écrits.
+function normalizeCorrection(c) {
+  if (!c || typeof c !== "object") return null;
+  const out = {
+    at: Number(c.at || 0),
+    status: String(c.status || "pending"),
+    submitted: typeof c.submitted === "string" ? c.submitted : (typeof c.base === "string" ? c.base : ""),
+    corrected: typeof c.corrected === "string" ? c.corrected : (typeof c.html === "string" ? c.html : ""),
+  };
+  if (typeof c.comment === "string" && c.comment) out.comment = c.comment;
+  return out;
+}
+const correctionStatusOf = (share) => normalizeCorrection(share?.correction)?.status || "submitted";
+const isCorrectionUnprocessed = (share) => share?.toTeacher &&
+  (correctionStatusOf(share) === "submitted" || correctionStatusOf(share) === "pending");
+// Non traitée = envoyée mais pas encore corrigée par l'enseignant. Une fois corrigée (pending),
+// la copie figée et la correction préservent la soumission : l'élève peut supprimer sa source,
+// et accepter la correction la restaurera.
+const isCorrectionUntreated = (share) => share?.toTeacher && correctionStatusOf(share) === "submitted";
 
 // Historique : versions détaillées conservées 21 jours.
 const vDir = (t) => path.join(t.base, ".versions", crypto.createHash("sha1").update(t.rel).digest("hex").slice(0, 16));
@@ -419,6 +481,30 @@ const historyPruner = setInterval(() => {
 }, 6 * 60 * 60 * 1000);
 historyPruner.unref?.();
 
+// ── Collaboration (issue #4) : présence + verrou d'édition, sans coédition temps réel ──
+const collab = createCollabStore();
+const collabLog = (event, detail = "") => console.log(`[collab] ${event}${detail ? ` — ${detail}` : ""}`);
+const collabKey = (t, me) => docKey(me.sheet, t.owner, t.rel);
+const collabLabel = (key) => { const [sheet, owner, rel] = key.split("\n"); return `${sheet}/${owner}/${rel}`; };
+const pruneCollab = (now = Date.now()) => {
+  for (const { key, lock } of pruneExpired(collab, now)) collabLog("verrou expiré", `${collabLabel(key)} · ${lock.name}`);
+};
+const collabSweeper = setInterval(() => pruneCollab(), 15_000);
+collabSweeper.unref?.();
+// Cible de collaboration : un document Word existant, jamais une pièce jointe ni un dossier.
+function collabTarget(req) {
+  const t = target(req);
+  if (req.query.asset || (req.body && typeof req.body === "object" && req.body.asset)) throw fail(400, "Pièce jointe invalide");
+  if (!isWordDocument(t.rel)) throw fail(400, "Seuls les documents WordScribe peuvent être modifiés en collaboration");
+  if (!fs.existsSync(t.abs) || fs.statSync(t.abs).isDirectory()) throw fail(404, "Introuvable");
+  return t;
+}
+const presencePayload = (key, me, now) => {
+  const lock = liveLock(collab, key, now);
+  const room = collab.presence.get(key);
+  return { lock, ...listPresence(collab, key, now), holdsLock: lock?.userId === me.id, myMode: room?.get(me.id)?.mode || null };
+};
+
 const folderSizeCache = new Map();
 async function calculateFolderSize(root) {
   let size = 0, files = 0;
@@ -476,22 +562,46 @@ app.post("/api/media-ticket", auth, wrap((req, res) => {
   res.json({ ticket: id });
 }));
 app.post("/api/mkdir", auth, wrap((req, res) => { const t = target(req); needWrite(t); fs.mkdirSync(t.abs, { recursive: true }); invalidateFolderSizes(); res.json({ ok: true }); }));
-app.post("/api/move", auth, wrap((req, res) => {
+app.post("/api/move", auth, wrap(async (req, res) => {
   const t = target(req); needWrite(t);
+  if (t.fromSnapshot) throw fail(409, "Le fichier d'origine a été supprimé ; la copie figée de la soumission ne peut pas être déplacée");
   const to = safeJoin(t.base, req.body.to);
   if (to === t.abs || to.startsWith(t.abs + path.sep)) throw fail(400, "Impossible de déplacer un dossier dans lui-même");
   if (!fs.existsSync(t.abs) || fs.existsSync(to)) throw fail(409, "Source absente ou destination existante");
-  fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(t.abs, to); invalidateFolderSizes(); res.json({ ok: true });
+  fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(t.abs, to); invalidateFolderSizes();
+  // Un renommage/déplacement ne doit pas faire perdre le partage ni la soumission figée.
+  const oldRel = t.rel.replace(/\\/g, "/"), newRel = String(req.body.to).replace(/\\/g, "/");
+  let sharesChanged = false;
+  for (const s of req.me.meta.shares) {
+    if (s.owner !== t.owner) continue;
+    if (s.path === oldRel || s.path.startsWith(`${oldRel}/`)) {
+      s.path = newRel + s.path.slice(oldRel.length);
+      if (s.submission) s.submission.sourcePath = s.path;
+      sharesChanged = true;
+    }
+  }
+  if (sharesChanged) await saveMeta(req.me.sheet, req.me.meta);
+  res.json({ ok: true });
 }));
 app.delete("/api/file", auth, wrap(async (req, res) => {
   const t = target(req); needWrite(t);
   if (!t.rel) throw fail(400, "Impossible de supprimer la racine");
+  if (t.fromSnapshot) throw fail(409, "Le fichier d'origine a déjà été supprimé ; la copie figée de la soumission est conservée pour l'enseignant");
+  // Une soumission non traitée ne peut pas être supprimée définitivement par l'élève :
+  // c'est à l'enseignant de la traiter ou de la retirer (DELETE /api/shares/:id).
+  if (!req.query.share && req.me.role === "user" && (req.query.scope || "me") === "me" && t.owner === req.me.id) {
+    const deletedPath = t.rel.replace(/\\/g, "/").replace(/\/+$/, "");
+    const blocking = req.me.meta.shares.find((share) => share.owner === req.me.id && isCorrectionUntreated(share) &&
+      (share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
+    if (blocking) throw fail(409, "Ce document a été envoyé en correction et n'a pas encore été traité. Demande à ton enseignant de traiter ou de retirer la soumission avant de supprimer le fichier.");
+  }
   fs.rmSync(t.abs, { recursive: true, force: true });
-  // Supprimer aussi les partages dont le fichier (ou le dossier parent) vient d'être effacé.
+  // Supprimer aussi les partages dont le fichier (ou le dossier parent) vient d'être effacé,
+  // sauf les soumissions en correction : leur copie figée les garde visibles pour l'enseignant.
   if (!req.query.share && req.me.role === "user" && (req.query.scope || "me") === "me" && t.owner === req.me.id) {
     const deletedPath = t.rel.replace(/\\/g, "/").replace(/\/+$/, "");
     const before = req.me.meta.shares.length;
-    req.me.meta.shares = req.me.meta.shares.filter((share) => share.owner !== req.me.id ||
+    req.me.meta.shares = req.me.meta.shares.filter((share) => share.owner !== req.me.id || share.toTeacher ||
       !(share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
     if (req.me.meta.shares.length !== before) await saveMeta(req.me.sheet, req.me.meta);
   }
@@ -502,9 +612,29 @@ app.get("/api/file", mediaAuth, wrap((req, res) => {
   if (!fs.existsSync(t.abs) || fs.statSync(t.abs).isDirectory()) throw fail(404, "Introuvable");
   res.sendFile(t.abs, { headers: { "Cache-Control": "no-store" } }); // gère aussi Range (audio/vidéo)
 }));
+// Version chargée par l'éditeur : la sauvegarde est conditionnée à cette date (issue #4).
+app.get("/api/file-info", auth, wrap((req, res) => {
+  const t = target(req);
+  if (!fs.existsSync(t.abs) || fs.statSync(t.abs).isDirectory()) throw fail(404, "Introuvable");
+  const st = fs.statSync(t.abs);
+  res.json({ exists: true, mtime: st.mtimeMs, size: st.size, canWrite: t.canWrite });
+}));
 app.put("/api/file", auth, wrap(async (req, res) => {
   const t = target(req); needWrite(t);
   if (!t.rel) throw fail(400, "Chemin manquant");
+  if (t.fromSnapshot) throw fail(409, "Le fichier d'origine a été supprimé ; réimporte-le avant de le modifier (la copie figée reste disponible pour la correction)");
+  if (isWordDocument(t.rel)) {
+    const key = docKey(req.me.sheet, t.owner, t.rel);
+    pruneCollab();
+    const baseMtime = req.query.baseMtime === undefined ? null : Number(req.query.baseMtime);
+    const currentMtime = fs.existsSync(t.abs) ? fs.statSync(t.abs).mtimeMs : null;
+    const blocked = checkSave(collab, key, req.me, baseMtime, currentMtime);
+    if (blocked) {
+      collabLog(blocked.details.code === "locked" ? "écriture refusée (verrou)" : "écriture refusée (conflit)",
+        `${collabLabel(key)} · ${req.me.name} · base=${baseMtime} · actuelle=${currentMtime}`);
+      throw Object.assign(fail(409, blocked.message), { details: blocked.details });
+    }
+  }
   fs.mkdirSync(path.dirname(t.abs), { recursive: true });
   const tmp = path.join(path.dirname(t.abs), "." + crypto.randomBytes(16).toString("hex") + ".upload");
   let bytes = 0;
@@ -518,7 +648,8 @@ app.put("/api/file", auth, wrap(async (req, res) => {
     if (isVersionable(t.rel)) snapshot(t, req.query.snap === "1", req.me);
     fs.renameSync(tmp, t.abs); invalidateFolderSizes();
   } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
-  res.json({ ok: true, mtime: Date.now() });
+  const st = fs.statSync(t.abs);
+  res.json({ ok: true, mtime: st.mtimeMs, size: st.size });
 }));
 const uploadLoc = (req) => req.query.share
   ? { share: String(req.query.share), ...(req.query.asset ? { asset: String(req.query.asset) } : {}) }
@@ -648,6 +779,7 @@ app.put("/api/upload/:id/chunk", auth, express.raw({ type: () => true, limit: "1
 }));
 app.post("/api/upload/:id/complete", auth, wrap((req, res) => {
   const session = readUpload(req.me, req.params.id);
+  if (session.target.fromSnapshot) throw fail(409, "Le fichier d'origine a été supprimé ; réimporte-le avant de le modifier (la copie figée reste disponible pour la correction)");
   const size = fs.statSync(session.partPath).size;
   if (size !== session.meta.size || Number(session.meta.offset) !== size) throw fail(409, "L’import n’est pas terminé; reprends le transfert");
   fs.mkdirSync(path.dirname(session.target.abs), { recursive: true });
@@ -686,9 +818,23 @@ app.get("/api/version", auth, wrap((req, res) => {
 // ── Partages ─────────────────────────────────────────────────────────────
 app.get("/api/shares", auth, (req, res) => {
   const { id, role, meta } = req.me;
-  const label = (s) => ({ id: s.id, name: s.name, path: s.path, owner: s.owner, ownerName: meta.users[s.owner]?.name || s.owner,
-    with: s.with, mode: s.mode, toTeacher: s.toTeacher, createdAt: s.createdAt, correction: s.correction ? { at: s.correction.at, status: s.correction.status } : null });
+  const label = (s) => {
+    const live = (() => {
+      try { const file = safeJoin(path.join(sheetDir(req.me.sheet), s.owner), s.path); return fs.existsSync(file) && !fs.statSync(file).isDirectory(); }
+      catch { return false; }
+    })();
+    const snap = submissionFile(req.me.sheet, s);
+    const correction = normalizeCorrection(s.correction);
+    return { id: s.id, name: s.name, path: s.path, owner: s.owner, ownerName: meta.users[s.owner]?.name || s.owner,
+      with: s.with, mode: s.mode, toTeacher: s.toTeacher, createdAt: s.createdAt,
+      sourceDeleted: !live, hasSnapshot: !!(snap && fs.existsSync(snap)),
+      submission: s.submission ? { at: s.submission.at, size: s.submission.size } : null,
+      correction: correction ? { at: correction.at, status: correction.status, ...(correction.comment ? { comment: correction.comment } : {}) } : null };
+  };
+  // Une soumission en correction survit à la suppression du fichier vivant grâce à sa copie figée.
   const activeShares = meta.shares.filter((share) => {
+    const snap = submissionFile(req.me.sheet, share);
+    if (share.toTeacher && snap && fs.existsSync(snap)) return true;
     try {
       const file = safeJoin(path.join(sheetDir(req.me.sheet), share.owner), share.path);
       return fs.existsSync(file) && !fs.statSync(file).isDirectory();
@@ -710,36 +856,152 @@ app.post("/api/shares", auth, wrap(async (req, res) => {
   const ids = withUsers.filter((u) => meta.users[u] && u !== id); // uniquement la même feuille d'appel
   let s = meta.shares.find((x) => x.owner === id && x.path === rel);
   if (!s) { s = { id: rid(), owner: id, path: rel, name: path.basename(rel).replace(/\.(?:doc\.html|word\.json|docx)$/i, ""), with: [], mode: "view", toTeacher: false, createdAt: Date.now() }; meta.shares.push(s); }
+  const wasTeacher = s.toTeacher;
+  // Annuler l'envoi en correction d'une soumission non traitée est réservé à l'enseignant
+  // (retrait via DELETE /api/shares/:id) : sinon la garde de DELETE /api/file serait contournable.
+  if (wasTeacher && !toTeacher && isCorrectionUnprocessed(s)) throw fail(409, "Cette soumission est en attente de correction. Demande à ton enseignant de la traiter ou de la retirer avant de l'annuler.");
   s.with = ids; s.mode = isCollaborative(rel) && mode === "edit" ? "edit" : "view";
   const newlyTeacher = !!toTeacher && !s.toTeacher;
   s.toTeacher = !!toTeacher;
+  if (s.toTeacher && (newlyTeacher || req.body.resend === true)) {
+    // (Ré)envoi : copie figée de la version envoyée + nouveau cycle de correction.
+    // Un renvoi explicite après une correction en attente repart d'une copie neuve.
+    s.submission = takeSubmissionSnapshot(sheet, s, abs);
+    s.correction = { submitted: "", corrected: "", at: Date.now(), status: "submitted" };
+  } else if (!s.toTeacher && wasTeacher) {
+    // Soumission annulée après traitement : on efface la copie figée et la correction.
+    removeSubmissionSnapshot(sheet, s);
+    s.submission = undefined; s.correction = undefined;
+  }
   if (!s.with.length && !s.toTeacher) meta.shares = meta.shares.filter((x) => x !== s);
   await saveMeta(sheet, meta);
   if (newlyTeacher) mail(meta.teacherEmail, `Scribe : « ${s.name} » partagé par ${req.me.name}`,
     `<p><b>${escapeHtml(req.me.name)}</b> a partagé le document « ${escapeHtml(s.name)} » avec vous dans Martinews Scribe (onglet Corrections).</p>`);
   res.json({ ok: true, id: s.id });
 }));
+
+// ── Présence et verrou d'édition (issue #4) ───────────────────────────────
+// Une seule personne modifie un document Word à la fois ; les autres voient qui
+// modifie et qui regarde. Le verrou expire sans heartbeat (30 s par défaut) ;
+// la correction de l'enseignant reste séparée (mode "correction", sans verrou).
+app.get("/api/presence", auth, wrap((req, res) => {
+  const t = collabTarget(req);
+  pruneCollab();
+  res.json(presencePayload(collabKey(t, req.me), req.me, Date.now()));
+}));
+app.post("/api/presence", auth, wrap(async (req, res) => {
+  const t = collabTarget(req);
+  const mode = req.body?.mode;
+  if (!["edit", "view", "correction"].includes(mode)) throw fail(400, "Mode de présence invalide");
+  if (mode === "edit") needWrite(t);
+  if (mode === "correction" && !(req.me.role === "admin" && t.share)) throw fail(403, "La correction est réservée à l'enseignant");
+  const key = collabKey(t, req.me);
+  const now = Date.now();
+  pruneCollab(now);
+  touchPresence(collab, key, req.me, mode, now);
+  if (mode === "edit") {
+    const baseMtime = req.body?.baseMtime === undefined ? null : Number(req.body.baseMtime);
+    const acquired = acquireLock(collab, key, req.me, baseMtime, now);
+    if (!acquired.ok) {
+      // L'utilisateur reste présent en consultation : il voit qui modifie.
+      touchPresence(collab, key, req.me, "view", now);
+      collabLog("verrou refusé", `${collabLabel(key)} · ${req.me.name} · détenu par ${acquired.holder.name}`);
+      throw Object.assign(fail(409, `« ${acquired.holder.name} » est en train de modifier ce document`), { details: { code: "locked", holder: acquired.holder } });
+    }
+    collabLog("verrou pris", `${collabLabel(key)} · ${req.me.name}`);
+  }
+  res.json({ ok: true, ...presencePayload(key, req.me, now) });
+}));
+app.post("/api/presence/heartbeat", auth, wrap(async (req, res) => {
+  const t = collabTarget(req);
+  const key = collabKey(t, req.me);
+  const now = Date.now();
+  pruneCollab(now);
+  const room = collab.presence.get(key);
+  const previous = room?.get(req.me.id);
+  // Une présence expirée (ordinateur en veille, réseau coupé) repart en consultation :
+  // le verrou perdu ne se reprend jamais tout seul.
+  touchPresence(collab, key, req.me, previous?.mode || "view", now);
+  const beat = heartbeatLock(collab, key, req.me.id, now);
+  const payload = presencePayload(key, req.me, now);
+  if (previous?.mode === "edit" && !beat.ok && beat.holder) {
+    collabLog("verrou perdu", `${collabLabel(key)} · ${req.me.name} · repris par ${beat.holder.name}`);
+  }
+  res.json({ ok: true, ...payload });
+}));
+app.post("/api/presence/leave", auth, wrap(async (req, res) => {
+  const t = collabTarget(req);
+  const key = collabKey(t, req.me);
+  const { releasedLock, lock } = leavePresence(collab, key, req.me.id);
+  if (releasedLock) collabLog("verrou libéré", `${collabLabel(key)} · ${lock.name}`);
+  res.json({ ok: true });
+}));
 // Correction par l'enseignant : le texte d'origine est conservé pour marquer les changements.
-app.put("/api/correction", auth, adminOnly, wrap(async (req, res) => {
+// Champs (nouveaux noms ; base/html historiques relus par normalizeCorrection) :
+// submitted = version soumise par l'élève, corrected = version corrigée par l'enseignant.
+// Limite JSON relevée (50 Mo, comme l'acceptation brute) : base + html
+// contiennent deux copies du document sérialisé.
+app.put("/api/correction", auth, adminOnly, express.json({ limit: "50mb" }), wrap(async (req, res) => {
   const t = target(req); const s = t.share;
   if (!s || !s.toTeacher || !isWordDocument(t.rel)) throw fail(400, "Seuls les documents WordScribe peuvent être corrigés");
-  const submittedBase = typeof req.body.base === "string" ? req.body.base : "";
-  const original = s.correction?.status === "pending" ? s.correction.base : submittedBase || (isWordDocx(t.rel) ? "" : fs.readFileSync(t.abs, "utf8"));
-  if (!original) throw fail(400, "Rouvre le document dans WordScribe avant de commencer la correction");
-  s.correction = { base: original, html: String(req.body.html || ""), at: Date.now(), status: "pending" };
+  const previous = normalizeCorrection(s.correction);
+  // La base soumise est conservée d'un brouillon à l'autre ; sinon on prend celle envoyée par le client.
+  // Pour un DOCX, une base vide est acceptée : la copie figée de la soumission permet toujours
+  // de rouvrir l'original et de calculer le diff côté client.
+  let submitted = previous?.status === "pending" ? previous.submitted
+    : (typeof req.body.submitted === "string" ? req.body.submitted : (typeof req.body.base === "string" ? req.body.base : ""));
+  const corrected = typeof req.body.corrected === "string" ? req.body.corrected : (typeof req.body.html === "string" ? req.body.html : "");
+  if (!corrected) throw fail(400, "Correction vide");
+  if (!submitted && !isWordDocx(t.rel) && !isWordDoc(t.rel)) {
+    try { submitted = fs.readFileSync(t.abs, "utf8"); } catch { submitted = ""; }
+  }
+  s.correction = { submitted, corrected, at: Date.now(), status: "pending" };
   await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
 }));
-app.get("/api/correction", auth, wrap((req, res) => { const t = target(req); res.json(t.share?.correction || null); }));
-app.post("/api/correction/accept", express.raw({ type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", limit: "50mb" }), auth, wrap(async (req, res) => {
+app.get("/api/correction", auth, wrap((req, res) => { const t = target(req); res.json(normalizeCorrection(t.share?.correction)); }));
+// Refus par l'enseignant, avec commentaire facultatif renvoyé à l'élève.
+// L'élève peut ensuite renvoyer le document : un nouvel envoi rouvre un cycle (statut submitted).
+app.post("/api/correction/reject", auth, adminOnly, wrap(async (req, res) => {
+  const t = target(req); const s = t.share;
+  if (!s || !s.toTeacher || !isWordDocument(t.rel)) throw fail(400, "Seule une soumission en correction peut être refusée");
+  const previous = normalizeCorrection(s.correction);
+  if (previous?.status === "accepted") throw fail(400, "Cette correction a déjà été acceptée");
+  const comment = typeof req.body?.comment === "string" ? req.body.comment.slice(0, 2000) : "";
+  s.correction = { submitted: previous?.submitted || "", corrected: previous?.corrected || "", at: Date.now(), status: "rejected", ...(comment ? { comment } : {}) };
+  await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
+}));
+// Retrait d'une soumission par l'enseignant : la copie figée est effacée et le partage
+// enseignant est levé. C'est ce retrait qui autorise ensuite l'élève à supprimer son fichier.
+app.delete("/api/shares/:id", auth, adminOnly, wrap(async (req, res) => {
+  const { meta, sheet } = req.me;
+  const s = meta.shares.find((x) => x.id === req.params.id);
+  if (!s || !s.toTeacher) throw fail(404, "Soumission en correction introuvable");
+  removeSubmissionSnapshot(sheet, s);
+  s.toTeacher = false; s.submission = undefined; s.correction = undefined;
+  if (!s.with.length) meta.shares = meta.shares.filter((x) => x !== s);
+  await saveMeta(sheet, meta); res.json({ ok: true });
+}));
+// L'acceptation ne dépend pas du Content-Type envoyé : un Blob exporté sans
+// type (ou avec un autre type) était rejeté alors que le fichier était valide.
+// La validation réelle est la signature ZIP (PK) du DOCX, vérifiée ci-dessous.
+app.post("/api/correction/accept", express.raw({ type: () => true, limit: "50mb" }), auth, wrap(async (req, res) => {
+
   const t = target(req); const s = t.share;
   if (!s || !isWordDocument(t.rel) || s.owner !== req.me.id || !s.correction) throw fail(400, "Aucune correction WordScribe à accepter");
+  const c = normalizeCorrection(s.correction);
+  if (!c || c.status !== "pending") throw fail(400, "Aucune correction en attente à accepter");
   let restored;
   if (isWordDocx(t.rel)) {
     if (!Buffer.isBuffer(req.body) || req.body.length < 4 || req.body[0] !== 0x50 || req.body[1] !== 0x4b) throw fail(400, "Le document DOCX corrigé est manquant ou invalide");
     restored = req.body;
-  } else restored = Buffer.from(s.correction.html, "utf8");
-  snapshot(t, true, req.me); fs.writeFileSync(t.abs, restored);
-  s.correction = { ...s.correction, status: "accepted" }; await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
+  } else restored = Buffer.from(c.corrected, "utf8");
+  // La correction acceptée restaure/met à jour le fichier vivant, même si la source avait été supprimée.
+  const liveAbs = safeJoin(path.join(sheetDir(req.me.sheet), s.owner), s.path);
+  if (fs.existsSync(liveAbs)) snapshot({ abs: liveAbs, base: path.join(sheetDir(req.me.sheet), s.owner), rel: s.path }, true, req.me);
+  fs.mkdirSync(path.dirname(liveAbs), { recursive: true });
+  fs.writeFileSync(liveAbs, restored);
+  invalidateFolderSizes();
+  s.correction = { ...c, status: "accepted", at: Date.now() }; await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
 }));
 
 // ── Administration (enseignant) ──────────────────────────────────────────
@@ -777,9 +1039,13 @@ app.put("/api/admin/settings", auth, adminOnly, wrap(async (req, res) => {
 }));
 app.get("/api/health", wrap(async (_q, r) => { await pool.query("SELECT 1 FROM scribe_workspaces LIMIT 1"); r.json({ ok: true }); }));
 
+// Route API inconnue (ex. serveur plus ancien que le front) : erreur JSON explicite
+// au lieu de la page HTML 404 d'Express, que le front ne peut qu'afficher comme « Erreur 404 ».
+app.use("/api", (_req, res) => res.status(404).json({ error: "Route inconnue : mets à jour le serveur Scribe puis redémarre-le" }));
+
 app.use((err, _req, res, _next) => {
   if (!err.status) console.error(err);
-  res.status(err.status || 500).json({ error: err.status ? err.message : "Erreur serveur" });
+  res.status(err.status || 500).json({ error: err.status ? err.message : "Erreur serveur", ...(err.details ? { details: err.details } : {}) });
 });
 export { app, pool };
 async function start() {

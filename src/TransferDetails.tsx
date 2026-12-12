@@ -39,7 +39,7 @@ export default function TransferDetails({ onBack, onResume }: Props) {
       </div>
       <div className="transfer-current-file"><span className="transfer-current-file-icon"><FileArchive size={18} /></span><span><small>{active ? "FICHIER EN COURS" : "DERNIER FICHIER TRAITÉ"}</small><b>{transfer.name}</b></span><strong>{transfer.percent === null ? "Préparation" : `${transfer.percent}%`}</strong></div>
       {transfer.error && <div className="transfer-job-error"><AlertCircle size={17} /><span><b>{transfer.status === "error" ? "Le transfert a été arrêté" : "Détail"}</b><small>{transfer.error}</small></span></div>}
-      {!active && !complete && <div className="transfer-resume-note"><RotateCw size={17} /><span>{transfer.sourceId ? "Les fichiers sélectionnés sont conservés dans cette application. « Reprendre » les retrouvera et continuera sans te redemander le dossier." : "Cette ancienne sélection ne peut pas être retrouvée. Choisis-la une fois pour que Scribe la mémorise lors des prochaines reprises."}</span></div>}
+      {!active && !complete && <div className="transfer-resume-note"><RotateCw size={17} /><span>{transfer.sourceId ? "Les fichiers sélectionnés sont conservés dans cette application. « Reprendre » les retrouvera et continuera sans te redemander le dossier — les fichiers déjà envoyés ne sont pas renvoyés. L'envoi continue tant que l'application reste ouverte : dans la version bureau, fermer la fenêtre la range dans la barre d'état sans l'arrêter ; dans le navigateur, fermer l'onglet l'interrompt (la reprise reste possible ensuite)." : "Cette ancienne sélection ne peut pas être retrouvée. Choisis-la une fois pour que Scribe la mémorise lors des prochaines reprises."}</span></div>}
     </article>
   </section>;
 }

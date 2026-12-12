@@ -6,6 +6,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, WindowEvent,
 };
+use tauri_plugin_window_state::StateFlags;
 
 /// Vrai si l'app peut se remplacer elle-même (sous Linux : seulement l'AppImage).
 #[tauri::command]
@@ -57,12 +58,31 @@ fn main() {
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
+            // 2e lancement pendant que l'app vit dans le tray : la fenêtre
+            // est masquée (fermeture vers le tray), unminimize + focus seuls
+            // ne la réaffichent pas — il faut show() explicitement, sinon
+            // le 2e lancement ne montre rien du tout.
+            show_main_window(app);
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // LANCEMENT 2 : la visibilité n'est ni sauvegardée ni restaurée.
+        // Fermer la fenêtre ne fait que la masquer (tray) ; avec le flag
+        // VISIBLE, le plugin enregistrait visible:false à la fermeture puis
+        // au quitter, et le lancement suivant restaurait une fenêtre masquée :
+        // écran noir jusqu'à ce que React soit monté et appelle show().
+        // Sans VISIBLE, la fenêtre suit toujours `visible: true` de
+        // tauri.conf.json et le préboot s'affiche dès la création.
+        // Taille / position / maximisé / plein écran restent restaurés.
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(
+                    StateFlags::SIZE
+                        | StateFlags::POSITION
+                        | StateFlags::MAXIMIZED
+                        | StateFlags::FULLSCREEN
+                        | StateFlags::DECORATIONS,
+                )
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![can_self_update, restart_app])
         .on_window_event(|window, event| {

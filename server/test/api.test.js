@@ -16,7 +16,7 @@ after(async () => { await pool.end(); });
 // Identifiants uniques par exécution : la suite peut tourner plusieurs fois sur la même base
 // sans collision sur les feuilles (ni faux échec, ni blocage en sortie).
 const RUN = Date.now().toString(36);
-const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`;
+const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
 
 // --- DOCX minimal (ZIP stocké, construit à la main : pas de dépendance zip) ---
 const CRC_TABLE = (() => {
@@ -109,13 +109,20 @@ test("parcours complet : espace, 1re connexion, mot de passe, fichiers, correcti
     const t = (await j("POST", "/login", { sheet: SHEET_A, user, secret: "nouveaumdp1" })).body.token;
     assert.equal((await j("PUT", "/file?path=a.doc.html", undefined, t, "<p>Bonjour</p>")).status, 200);
     assert.equal((await j("GET", "/file?path=../x", undefined, t)).status, 400);
-    assert.equal((await j("PUT", "/file?scope=shared&path=x.txt", undefined, t, "x")).status, 403);
-    await j("POST", "/shares", { path: "a.doc.html", toTeacher: true }, t);
+    // Le tronc commun est ouvert en écriture à tous par défaut depuis la
+    // migration MariaDB (73254fc : sharedRules [{ path: "/", editors: ["*"] }]).
+    assert.equal((await j("PUT", "/file?scope=shared&path=x.txt", undefined, t, "x")).status, 200);
+    assert.equal((await j("GET", "/file?scope=shared&path=x.txt", undefined, t)).body, "x");
+    // Un .doc.html n'est plus envoyable en correction depuis le passage au
+    // DOCX comme format de travail (5450277) : la correction porte sur un DOCX.
+    assert.equal((await j("POST", "/shares", { path: "a.doc.html", toTeacher: true }, t)).status, 400);
+    assert.equal((await j("PUT", "/file?path=a.docx", undefined, t, Buffer.from("PK\x03\x04ORIGINAL", "latin1"))).status, 200);
+    await j("POST", "/shares", { path: "a.docx", toTeacher: true }, t);
     const at = (await j("POST", "/login", { sheet: SHEET_A, user: "prof", secret: "12345678" })).body.token;
     const sid = (await j("GET", "/shares", undefined, at)).body.incoming[0].id;
-    await j("PUT", `/correction?share=${sid}`, { html: "<p>Bonjour !</p>" }, at);
-    await j("POST", `/correction/accept?share=${sid}`, {}, t);
-    assert.equal((await j("GET", "/file?path=a.doc.html", undefined, t)).body, "<p>Bonjour !</p>");
+    await j("PUT", `/correction?share=${sid}`, { corrected: "{}", submitted: "{}" }, at);
+    await j("POST", `/correction/accept?share=${sid}`, undefined, t, Buffer.from("PK\x03\x04CORRIGE", "latin1"));
+    assert.equal((await j("GET", "/file?path=a.docx", undefined, t)).body, "PK\x03\x04CORRIGE");
     // Tailles de dossiers (issue #8) : dossier, fichier seul, dossier absent, route inconnue.
     assert.equal((await j("POST", "/mkdir?path=dossier", {}, t)).status, 200);
     assert.equal((await j("PUT", "/file?path=dossier/a.txt", undefined, t, "abc")).status, 200);
@@ -128,8 +135,10 @@ test("parcours complet : espace, 1re connexion, mot de passe, fichiers, correcti
     const unknown = await j("GET", "/route-inconnue", undefined, t);
     assert.equal(unknown.status, 404);
     assert.match(unknown.body.error, /Route inconnue/);
-  // Sans pool.end(), le pool MariaDB garde le processus Node en vie et « npm test » ne se termine jamais (CI bloquée).
-  } finally { srv.close(); await pool.end(); }
+  // Le pool est fermé une seule fois pour tout le fichier, par le hook `after` en tête
+  // de fichier : le fermer ici coupait MariaDB pour tous les tests suivants
+  // (« Pool is closed ») et la suite ne pouvait plus rien valider.
+  } finally { srv.close(); }
 });
 
 test("collaboration : verrou, présence et conflit de version", async () => {
@@ -140,15 +149,15 @@ test("collaboration : verrou, présence et conflit de version", async () => {
   };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   try {
-    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: "B", adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_COLLAB, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
     const [lea, hugo] = ws.users;
     const login = async (user, code) => {
-      const first = (await j("POST", "/login", { sheet: "B", user: user.user, secret: code })).body;
+      const first = (await j("POST", "/login", { sheet: SHEET_COLLAB, user: user.user, secret: code })).body;
       await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
-      return (await j("POST", "/login", { sheet: "B", user: user.user, secret: "nouveaumdp1" })).body.token;
+      return (await j("POST", "/login", { sheet: SHEET_COLLAB, user: user.user, secret: "nouveaumdp1" })).body.token;
     };
     const tLea = await login(lea, lea.code), tHugo = await login(hugo, hugo.code);
-    const tProf = (await j("POST", "/login", { sheet: "B", user: "prof", secret: "12345678" })).body.token;
+    const tProf = (await j("POST", "/login", { sheet: SHEET_COLLAB, user: "prof", secret: "12345678" })).body.token;
 
     // Fichier inexistant : pas d'infos de version, pas de présence.
     assert.equal((await j("GET", "/file-info?path=doc.docx", undefined, tLea)).status, 404);
@@ -310,18 +319,18 @@ test("correction DOCX : envoi, correction enseignant, acceptation", async () => 
   // la validité OOXML complète relève de l'éditeur WordScribe.
   const fakeDocx = (tag) => Buffer.from(`PK\x03\x04${tag}`, "latin1");
   try {
-    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: "D", adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin"] })).body;
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_D, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin"] })).body;
     const { user, code } = ws.users[0];
-    const first = (await j("POST", "/login", { sheet: "D", user, secret: code })).body;
+    const first = (await j("POST", "/login", { sheet: SHEET_D, user, secret: code })).body;
     await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
-    const t = (await j("POST", "/login", { sheet: "D", user, secret: "nouveaumdp1" })).body.token;
+    const t = (await j("POST", "/login", { sheet: SHEET_D, user, secret: "nouveaumdp1" })).body.token;
     assert.equal((await j("PUT", "/file?path=devoir.docx", undefined, t, fakeDocx("ORIGINAL"))).status, 200);
     // Un fichier non WordScribe reste refusé en correction.
     assert.equal((await j("PUT", "/file?path=image.png", undefined, t, Buffer.from("PNG", "latin1"))).status, 200);
     assert.equal((await j("POST", "/shares", { path: "image.png", toTeacher: true }, t)).status, 400);
     // Envoi du DOCX en correction (400 avant le passage au format DOCX).
     assert.equal((await j("POST", "/shares", { path: "devoir.docx", toTeacher: true }, t)).status, 200);
-    const at = (await j("POST", "/login", { sheet: "D", user: "prof", secret: "12345678" })).body.token;
+    const at = (await j("POST", "/login", { sheet: SHEET_D, user: "prof", secret: "12345678" })).body.token;
     const incoming = (await j("GET", "/shares", undefined, at)).body.incoming;
     assert.equal(incoming.length, 1);
     assert.equal(incoming[0].path, "devoir.docx");
@@ -339,5 +348,71 @@ test("correction DOCX : envoi, correction enseignant, acceptation", async () => 
     // Un corps qui n'est pas un DOCX reste refusé.
     assert.equal((await j("POST", `/correction/accept?share=${sid}`, undefined, t, Buffer.from("pas un docx", "latin1"))).status, 400);
 
+  } finally { srv.close(); }
+});
+
+test("partages : collaboration et correction distingués ; suppression d'un fichier partagé bloquée", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  const j = async (m, u, body, tok, raw, contentType) => {
+    const r = await fetch(B + u, { method: m, headers: { ...(tok ? { authorization: `Bearer ${tok}` } : {}), ...(body ? { "content-type": "application/json" } : {}), ...(contentType ? { "content-type": contentType } : {}) }, body: raw ?? (body ? JSON.stringify(body) : undefined) });
+    return { status: r.status, body: await r.text().then((t) => { try { return JSON.parse(t); } catch { return t; } }) };
+  };
+  try {
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_D, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
+    const [lea, hugo] = ws.users;
+    const login = async (user, code) => {
+      const first = (await j("POST", "/login", { sheet: SHEET_D, user: user.user, secret: code })).body;
+      await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
+      return (await j("POST", "/login", { sheet: SHEET_D, user: user.user, secret: "nouveaumdp1" })).body.token;
+    };
+    const tLea = await login(lea, lea.code), tHugo = await login(hugo, hugo.code);
+    const tProf = (await j("POST", "/login", { sheet: SHEET_D, user: "prof", secret: "12345678" })).body.token;
+    const docx = minimalDocx("Devoir");
+    const sharesOf = async (tok) => (await j("GET", "/shares", undefined, tok)).body;
+
+    // 1) Collaboration : le destinataire voit le document, avec le nom du destinataire côté envoyeur.
+    assert.equal((await j("PUT", "/file?path=collab.docx", undefined, tLea, docx)).status, 200);
+    assert.equal((await j("POST", "/shares", { path: "collab.docx", withUsers: [hugo.user], toTeacher: false, mode: "view" }, tLea)).status, 200);
+    let hugoIn = (await sharesOf(tHugo)).incoming;
+    assert.equal(hugoIn.length, 1, "le collaborateur doit voir le document reçu");
+    assert.equal(hugoIn[0].path, "collab.docx");
+    assert.equal(hugoIn[0].toTeacher, false);
+    const leaOut = (await sharesOf(tLea)).outgoing;
+    assert.deepEqual(leaOut[0].withNames, ["Hugo Petit"], "le nom du destinataire est renvoyé, pas seulement son identifiant");
+    assert.equal(leaOut[0].teacherName, null);
+
+    // 2) Correction seule : aucun collaborateur, le destinataire est l'enseignant (jamais « 0 personnes »).
+    assert.equal((await j("PUT", "/file?path=correct.docx", undefined, tLea, docx)).status, 200);
+    assert.equal((await j("POST", "/shares", { path: "correct.docx", withUsers: [], toTeacher: true, mode: "view" }, tLea)).status, 200);
+    const profIn = (await sharesOf(tProf)).incoming;
+    assert.equal(profIn.length, 1, "l'enseignant doit voir la soumission en correction");
+    assert.equal(profIn[0].path, "correct.docx");
+    assert.equal(profIn[0].teacherName, "Enseignant");
+    assert.deepEqual(profIn[0].withNames, []);
+    assert.equal((await sharesOf(tHugo)).incoming.length, 1, "la correction ne doit pas apparaître chez le collaborateur");
+    const leaOut2 = (await sharesOf(tLea)).outgoing.find((s) => s.path === "correct.docx");
+    assert.deepEqual(leaOut2.withNames, []);
+    assert.equal(leaOut2.teacherName, "Enseignant");
+
+    // 3) Même document en collaboration ET en correction : visible des deux côtés, sans se mélanger.
+    assert.equal((await j("PUT", "/file?path=mixte.docx", undefined, tLea, docx)).status, 200);
+    assert.equal((await j("POST", "/shares", { path: "mixte.docx", withUsers: [hugo.user], toTeacher: true, mode: "view" }, tLea)).status, 200);
+    assert.ok((await sharesOf(tHugo)).incoming.some((s) => s.path === "mixte.docx"), "le collaborateur voit le document mixte");
+    assert.ok((await sharesOf(tProf)).incoming.some((s) => s.path === "mixte.docx"), "l'enseignant voit le document mixte");
+    const mixteOut = (await sharesOf(tLea)).outgoing.find((s) => s.path === "mixte.docx");
+    assert.deepEqual(mixteOut.withNames, ["Hugo Petit"]);
+    assert.equal(mixteOut.teacherName, "Enseignant");
+
+    // 4) Supprimer la source d'un partage en collaboration est bloqué : le document
+    // ne doit pas disparaître de « Partagés avec moi » chez le destinataire.
+    const blocked = await j("DELETE", "/file?path=collab.docx", undefined, tLea);
+    assert.equal(blocked.status, 409);
+    assert.match(blocked.body.error, /Hugo Petit/);
+    assert.ok((await sharesOf(tHugo)).incoming.some((s) => s.path === "collab.docx"),
+      "le document reste visible chez le destinataire tant que le partage existe");
+    // Après retrait du partage, la suppression redevient possible et le document disparaît.
+    assert.equal((await j("POST", "/shares", { path: "collab.docx", withUsers: [], toTeacher: false, mode: "view" }, tLea)).status, 200);
+    assert.equal((await j("DELETE", "/file?path=collab.docx", undefined, tLea)).status, 200);
+    assert.ok(!(await sharesOf(tHugo)).incoming.some((s) => s.path === "collab.docx"));
   } finally { srv.close(); }
 });

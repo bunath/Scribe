@@ -8,6 +8,7 @@ import { createBlankWordDocument, importHtmlToWordDocument, wordDocumentToDocx }
 import { beginTransfer, clearTransfer, getTransferSnapshot, markTransfer, markTransferFileComplete, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
 import { filesFromSavedSource, forgetSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
 import { formatSkippedNotice } from "./transfer-errors";
+import { describeFolderSizeError } from "./folder-size-error";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
@@ -38,6 +39,9 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [folderSizes, setFolderSizes] = useState<Record<string, { size: number; files: number }>>({});
   const [folderSizeLoading, setFolderSizeLoading] = useState<Record<string, boolean>>({});
+  // Bandeau d'information (pas une erreur de l'app locale) quand le serveur déployé
+  // est trop ancien pour connaître la taille des dossiers (issue #8).
+  const [sizeNotice, setSizeNotice] = useState("");
   const transfer = useTransferSnapshot();
   const [savedSource, setSavedSource] = useState<SavedSource | null>(null);
   const [savedSourcePermission, setSavedSourcePermission] = useState<"loading" | "granted" | "prompt" | "denied" | "missing">("missing");
@@ -67,7 +71,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   }, [transfer?.sourceId]);
 
   const refresh = useCallback(async () => {
-    try { const r = await A.ls({ scope, path: dir }); setList(r.entries); setCanWrite(r.canWrite); setErr(""); }
+    try { const r = await A.ls({ scope, path: dir }); setList(r.entries); setCanWrite(r.canWrite); setErr(""); setSizeNotice(""); }
     catch (e) { setErr((e as Error).message); }
   }, [scope, dir]);
   useEffect(() => { void refresh(); }, [refresh]);
@@ -97,14 +101,15 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const calculateFolderSize = async (path: string) => {
     const key = `${scope}:${path}`;
     setFolderSizeLoading((current) => ({ ...current, [key]: true }));
-    try { const result = await A.size({ scope, path }); setFolderSizes((current) => ({ ...current, [key]: result })); }
+    try { const result = await A.size({ scope, path }); setFolderSizes((current) => ({ ...current, [key]: result })); setSizeNotice(""); }
     catch (e) {
       const err = e as Error & { status?: number };
-      // 404 sans message du serveur = route absente : le serveur déployé est plus ancien que le front.
-      // « Dossier introuvable » (dossier supprimé entre-temps) est conservé tel quel.
-      setErr(err.status === 404 && err.message === "Erreur 404"
-        ? "Le serveur Scribe ne connaît pas la taille des dossiers : mets-le à jour puis redémarre-le."
-        : err.message);
+      // 404 « route absente » = serveur déployé trop ancien : bandeau d'information,
+      // pas une erreur de l'app locale. « Dossier introuvable » (dossier supprimé
+      // entre-temps) et les autres erreurs gardent le bandeau rouge.
+      const outdated = describeFolderSizeError(err);
+      if (outdated) setSizeNotice(outdated);
+      else setErr(err.message);
     }
     finally { setFolderSizeLoading((current) => ({ ...current, [key]: false })); }
   };
@@ -324,6 +329,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         <span className="progress-percent">{progress.percent === null ? "…" : `${overallProgress}%`}<small>{fmtSize(progress.bytesDone)} / {fmtSize(progress.totalBytes)}</small></span>
         {uploadAbort.current ? <button className="pause-upload" onClick={pauseTransfer}>Mettre en pause</button> : <button aria-label="Fermer l’avancement" onClick={() => { setProgress(null); clearTransfer(); }}><X size={16} /></button>}
       </div>}
+      {sizeNotice && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Taille des dossiers indisponible</b><small>{sizeNotice}</small></span><button aria-label="Fermer" onClick={() => setSizeNotice("")}><X size={15} /></button></div>}
       {err && <div className="workspace-alert error">{err}<button onClick={() => setErr("")}><X size={15} /></button></div>}
       {notice && <div className="workspace-alert success">{notice}<button onClick={() => setNotice("")}><X size={15} /></button></div>}
       <div className="file-list-head"><div><b>Fichiers et dossiers</b><span>{filtered.length} élément{filtered.length !== 1 ? "s" : ""}</span></div><span className="muted">{canWrite ? "Modification autorisée" : "Lecture seule"}</span></div>

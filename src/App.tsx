@@ -87,9 +87,11 @@ export default function App() {
   }, [load]);
   const retryServer = useCallback(() => { void connectServer(); }, [connectServer]);
   useEffect(() => {
-    // Issue #2 : la fenêtre doit être visible dès que React est monté, même
-    // si le plugin window-state a restauré un état masqué (fermeture vers
-    // le tray). Sur une fenêtre déjà visible, show() est sans effet.
+    // LANCEMENT 2 (filet de sécurité) : la fenêtre doit être visible dès
+    // que React est monté. Le plugin window-state ne restaure plus la
+    // visibilité (cf. main.rs), mais show() reste sans effet sur une
+    // fenêtre déjà visible et couvre tout autre état masqué restauré
+    // (ex. fermeture vers le tray sur une ancienne version).
     if (!desktop) return;
     let cancelled = false;
     void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {

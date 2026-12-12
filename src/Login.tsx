@@ -15,7 +15,6 @@ export default function Login({ onDone, serverStatus, serverError, onRetry }: { 
   const run = async (fn: () => Promise<void>) => { setErr(""); setBusy(true); try { await fn(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
 
   const login = () => run(async () => {
-    localStorage.removeItem("scribe_api");
     const sheet = f.sheet.trim();
     const r = await A.login(sheet, f.user.trim(), f.secret);
     rememberSheetName(sheet);

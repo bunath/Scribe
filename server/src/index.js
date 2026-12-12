@@ -367,7 +367,6 @@ const isDoc = (p) => p.endsWith(".doc.html");
 const isWordDoc = (p) => p.endsWith(".word.json");
 const isWordDocx = (p) => p.toLowerCase().endsWith(".docx");
 const isWordDocument = (p) => isWordDoc(p) || isWordDocx(p);
-const isTextDocument = (p) => isWordDocument(p);
 const isSheet = (p) => p.endsWith(".sheet.json");
 const isVideoProject = (p) => p.endsWith(".video.json");
 const isVersionable = (p) => isDoc(p) || isWordDocument(p) || isSheet(p) || isVideoProject(p) || p.endsWith(".slides.json") || p.endsWith(".canvas.json");
@@ -594,6 +593,17 @@ app.delete("/api/file", auth, wrap(async (req, res) => {
     const blocking = req.me.meta.shares.find((share) => share.owner === req.me.id && isCorrectionUntreated(share) &&
       (share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
     if (blocking) throw fail(409, "Ce document a été envoyé en correction et n'a pas encore été traité. Demande à ton enseignant de traiter ou de retirer la soumission avant de supprimer le fichier.");
+    // Un partage en collaboration ne doit pas disparaître sous les pieds du destinataire :
+    // tant qu'il existe, la source ne peut pas être supprimée. L'élève retire d'abord
+    // le partage (Partager → décocher les personnes), puis supprime le fichier.
+    // (Une soumission en correction traitée garde sa copie figée côté enseignant :
+    // seul le partage en collaboration bloque ici.)
+    const shared = req.me.meta.shares.find((share) => share.owner === req.me.id && share.with.length &&
+      (share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
+    if (shared) {
+      const names = shared.with.map((u) => req.me.meta.users[u]?.name || u).join(", ");
+      throw fail(409, `Ce document est partagé en collaboration avec ${names}. Retire le partage avant de le supprimer (Partager → décoche les personnes).`);
+    }
   }
   fs.rmSync(t.abs, { recursive: true, force: true });
   // Supprimer aussi les partages dont le fichier (ou le dossier parent) vient d'être effacé,
@@ -826,7 +836,9 @@ app.get("/api/shares", auth, (req, res) => {
     const snap = submissionFile(req.me.sheet, s);
     const correction = normalizeCorrection(s.correction);
     return { id: s.id, name: s.name, path: s.path, owner: s.owner, ownerName: meta.users[s.owner]?.name || s.owner,
-      with: s.with, mode: s.mode, toTeacher: s.toTeacher, createdAt: s.createdAt,
+      with: s.with, withNames: s.with.map((u) => meta.users[u]?.name || u),
+      teacherName: s.toTeacher ? (meta.admin?.name || "Enseignant") : null,
+      mode: s.mode, toTeacher: s.toTeacher, createdAt: s.createdAt,
       sourceDeleted: !live, hasSnapshot: !!(snap && fs.existsSync(snap)),
       submission: s.submission ? { at: s.submission.at, size: s.submission.size } : null,
       correction: correction ? { at: correction.at, status: correction.status, ...(correction.comment ? { comment: correction.comment } : {}) } : null };
@@ -852,7 +864,11 @@ app.post("/api/shares", auth, wrap(async (req, res) => {
   if (typeof rel !== "string" || !Array.isArray(withUsers)) throw fail(400, "Paramètres de partage invalides");
   const abs = safeJoin(path.join(sheetDir(sheet), id), rel);
   if (!rel || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) throw fail(404, "Document introuvable");
-  if (toTeacher && !isTextDocument(rel)) throw fail(400, "Seuls les documents WordScribe peuvent être envoyés en correction");
+  // Envoi en correction : les DOCX sont acceptés exactement comme les
+  // documents texte WordScribe (.doc.html, .word.json). L'ancien garde
+  // isTextDocument (texte seul) refusait les .docx avec le message
+  // « Seuls les documents texte peuvent être envoyés en correction ».
+  if (toTeacher && !isWordDocument(rel)) throw fail(400, "Seuls les documents WordScribe peuvent être envoyés en correction");
   const ids = withUsers.filter((u) => meta.users[u] && u !== id); // uniquement la même feuille d'appel
   let s = meta.shares.find((x) => x.owner === id && x.path === rel);
   if (!s) { s = { id: rid(), owner: id, path: rel, name: path.basename(rel).replace(/\.(?:doc\.html|word\.json|docx)$/i, ""), with: [], mode: "view", toTeacher: false, createdAt: Date.now() }; meta.shares.push(s); }

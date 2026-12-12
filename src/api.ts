@@ -3,7 +3,7 @@ export type Me = { sheet: string; id: string; role: "admin" | "user"; name: stri
 export type Entry = { name: string; type: "file" | "dir"; size?: number; mtime: number };
 export type CorrectionInfo = { at: number; status: string; comment?: string };
 export type Correction = { submitted: string; corrected: string; at: number; status: string; comment?: string };
-export type Share = { id: string; name: string; path: string; owner: string; ownerName: string; with: string[]; mode: "view" | "edit"; toTeacher: boolean; createdAt: number; sourceDeleted: boolean; hasSnapshot: boolean; submission: { at: number; size: number } | null; correction: CorrectionInfo | null };
+export type Share = { id: string; name: string; path: string; owner: string; ownerName: string; with: string[]; withNames: string[]; teacherName: string | null; mode: "view" | "edit"; toTeacher: boolean; createdAt: number; sourceDeleted: boolean; hasSnapshot: boolean; submission: { at: number; size: number } | null; correction: CorrectionInfo | null };
 /** Où se trouve un fichier : mon dossier, le dossier partagé, ou un document partagé avec moi. */
 export type Loc = { scope?: "me" | "shared"; path?: string; share?: string; asset?: string };
 export type Version = { at: number; by: string; userId: string; role: string; size: number };
@@ -17,8 +17,23 @@ export type ScribeErrorDetails = { code?: string; holder?: { userId: string; nam
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
+/** Adresse de production de l'API Scribe : la même pour tout le monde, web comme Tauri. */
+const PRODUCTION_API = "https://nath.tailffd3b0.ts.net:10000/api";
+
 declare global { interface Window { SCRIBE_CONFIG?: { api: string } } }
-export const apiBase = () => (window.SCRIBE_CONFIG?.api || "https://nath.tailffd3b0.ts.net:10000/api").replace(/\/+$/, "");
+/**
+ * Adresse de l'API. Elle ne vient jamais de l'interface ni du stockage local :
+ * - en dev uniquement, `VITE_SCRIBE_API` permet de pointer vers un serveur local
+ *   (ex. `VITE_SCRIBE_API=http://localhost:8787/api pnpm run dev`) ;
+ * - sinon `window.SCRIBE_CONFIG.api` (public/config.js, copié dans docs/ au build) ;
+ * - sinon l'adresse de production codée en dur ci-dessus.
+ * En build de production la branche dev est éliminée : l'utilisateur final n'a
+ * aucun moyen de choisir un autre serveur.
+ */
+export const apiBase = () => {
+  if (import.meta.env.DEV && import.meta.env.VITE_SCRIBE_API) return import.meta.env.VITE_SCRIBE_API.replace(/\/+$/, "");
+  return (window.SCRIBE_CONFIG?.api || PRODUCTION_API).replace(/\/+$/, "");
+};
 let token = sessionStorage.getItem("scribe_token") || localStorage.getItem("scribe_token") || "";
 export function setToken(t: string, remember: boolean) {
   token = t; sessionStorage.setItem("scribe_token", t);

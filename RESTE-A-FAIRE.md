@@ -73,6 +73,8 @@ Le tronc commun et les partages permettent à plusieurs personnes d’écrire, m
 
 Ajouter des tests de deux clients qui modifient la même page, le même tableur et le même projet vidéo. La première livraison sûre peut utiliser les verrous ; la coédition en direct sera une étape distincte.
 
+> Première livraison (issue #4, branche `fix/scribe-issue-4`) : stratégie 2 implémentée pour les documents WordScribe — présence + verrou d'édition à bail (30 s, heartbeat), sauvegarde conditionnée à la version chargée (409 conflit), panneau de conflit (recharger / enregistrer une copie / comparer l'historique). La coédition en direct avec curseurs reste une étape distincte, non annoncée.
+
 ### Droits sur les dossiers
 
 - Afficher à l’utilisateur s’il est lecteur ou éditeur avant d’ouvrir un fichier.

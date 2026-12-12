@@ -1,17 +1,25 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { A, hasToken, logout, rememberSheetName, type Loc, type Me } from "./api";
-import StartupScreen from "./StartupScreen";
 import TransferCenter from "./TransferCenter";
-import TransferDetails from "./TransferDetails";
-import ServerOfflineScreen from "./ServerOfflineScreen";
 import { checkForUpdate } from "./update";
 import { getTransferSnapshot, markTransferOffline, useTransferSnapshot } from "./transfer-store";
 import { isWordDocument } from "./util";
 
 type Tab = "me" | "shared" | "incoming" | "corrections" | "admin" | "downloads";
 type ServerStatus = "checking" | "online" | "offline";
-export type Open = { loc: Loc; name: string; canWrite: boolean };
+export type Open = { loc: Loc; name: string; canWrite: boolean; ownerName?: string };
+
+/** Premier écran utile dès que React est monté (voir Pieride) : ni le
+ *  serveur ni la session ne bloquent l'affichage. La vérification du
+ *  serveur et la restauration de session continuent en arrière-plan et
+ *  basculent vers l'app, le login ou l'état hors ligne quand elles se
+ *  terminent. Il n'y a plus d'écran de démarrage bloquant : l'ancien
+ *  StartupScreen restait affiché pendant toute la vérification et donnait
+ *  l'impression d'un démarrage long, alors que le blocage venait du réseau
+ *  derrière lui. Avant React, c'est le pré-démarrage léger de index.html
+ *  (sans asset, peint immédiatement) qui s'affiche — jamais un écran noir. */
+const BOOT_DELAY_MS = 120;
 
 const WordCanvasEditor = lazy(() => import("./WordCanvasEditor"));
 const Admin = lazy(() => import("./Admin"));
@@ -20,14 +28,16 @@ const Files = lazy(() => import("./Files"));
 const Login = lazy(() => import("./Login"));
 const SharedWithMe = lazy(() => import("./SharedWithMe"));
 const Viewer = lazy(() => import("./Viewer"));
+// Écrans secondaires (issue #2) : chargés à la demande uniquement, comme les
+// autres écrans. Seul TransferCenter reste synchrone.
+const TransferDetails = lazy(() => import("./TransferDetails"));
+const ServerOfflineScreen = lazy(() => import("./ServerOfflineScreen"));
 
 export default function App() {
   const desktop = isTauri();
   const [me, setMe] = useState<Me | null>(null);
-  const [checking, setChecking] = useState(hasToken());
+  const [, setChecking] = useState(hasToken());
   const [booted, setBooted] = useState(false);
-  const [initialConnectionDone, setInitialConnectionDone] = useState(false);
-  const [startupStage, setStartupStage] = useState<"splash" | "checking">("splash");
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [serverError, setServerError] = useState("");
   const [tab, setTab] = useState<Tab>("me");
@@ -52,10 +62,9 @@ export default function App() {
     }
     finally { setChecking(false); }
   }, []);
-  const connectServer = useCallback(async (startup = false) => {
+  const connectServer = useCallback(async () => {
     setServerStatus("checking");
     setServerError("");
-    if (startup) setStartupStage("checking");
     let restoredSession = false;
     try {
       if (hasToken() && !meRef.current) {
@@ -75,28 +84,59 @@ export default function App() {
       setServerStatus("online");
     } catch (error) {
       setServerStatus("offline"); setServerError((error as Error).message);
-    } finally { setChecking(false); if (startup) setInitialConnectionDone(true); }
+    } finally { setChecking(false); }
   }, [load]);
   const retryServer = useCallback(() => { void connectServer(); }, [connectServer]);
   useEffect(() => {
-    void connectServer(true);
-    // Let the login screen appear while health checks run in the background.
+    // LANCEMENT 2 (filet de sécurité) : la fenêtre doit être visible dès
+    // que React est monté. Le plugin window-state ne restaure plus la
+    // visibilité (cf. main.rs), mais show() reste sans effet sur une
+    // fenêtre déjà visible et couvre tout autre état masqué restauré
+    // (ex. fermeture vers le tray sur une ancienne version).
+    if (!desktop) return;
+    let cancelled = false;
+    void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
+      if (!cancelled) void getCurrentWindow().show().catch(() => {});
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [desktop]);
+  useEffect(() => {
+    void connectServer();
+    // Premier écran utile dès que React est monté : on n'attend plus la
+    // fin de la vérification serveur/session (elle continue en arrière-plan).
     const timer = window.setTimeout(() => {
       setBooted(true);
-      if (!hasToken()) setInitialConnectionDone(true);
-    }, 120);
-    return () => window.clearTimeout(timer);
+    }, BOOT_DELAY_MS);
+    return () => { window.clearTimeout(timer); };
   }, [connectServer]);
   useEffect(() => {
     if (!booted) return;
     requestAnimationFrame(() => {
       performance.mark("scribe:app-visible");
+      performance.mark("scribe:first-interactive");
       if (performance.getEntriesByName("scribe:preboot-painted").length) {
         performance.measure("scribe:preboot-to-app-visible", "scribe:preboot-painted", "scribe:app-visible");
+        performance.measure("scribe:preboot-to-first-interactive", "scribe:preboot-painted", "scribe:first-interactive");
+      }
+      if (import.meta.env.DEV) {
+        console.info("[scribe:startup]", performance.getEntriesByType("measure").filter((m) => m.name.startsWith("scribe:")).map((m) => `${m.name}=${Math.round(m.duration)}ms`).join(" "));
       }
     });
-    const timer = window.setTimeout(() => { void checkForUpdate((v) => confirm(`Une nouvelle version (${v}) de Scribe est disponible. L'installer maintenant ?`)); }, 2_500);
-    return () => window.clearTimeout(timer);
+    // Issue #2 : la vérification de mise à jour n'a rien à faire dans les
+    // premières secondes — elle attend que le navigateur soit inactif
+    // (repli : 10 s) et que la fenêtre soit visible.
+    const checkUpdate = () => { if (document.visibilityState === "visible") void checkForUpdate((v) => confirm(`Une nouvelle version (${v}) de Scribe est disponible. L'installer maintenant ?`)); };
+    let idleId: number | undefined;
+    let fallback: number | undefined;
+    if (typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(checkUpdate, { timeout: 10_000 });
+    } else {
+      fallback = window.setTimeout(checkUpdate, 10_000);
+    }
+    return () => {
+      if (idleId !== undefined) window.cancelIdleCallback?.(idleId);
+      if (fallback !== undefined) window.clearTimeout(fallback);
+    };
   }, [booted]);
 
   useEffect(() => {
@@ -123,9 +163,9 @@ export default function App() {
     return () => { active = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [booted, me]);
 
-  if (!booted || (!initialConnectionDone && serverStatus === "checking")) return <StartupScreen stage={startupStage} />;
-  if (!me) return <Suspense fallback={<StartupScreen stage="checking" />}><Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} /></Suspense>;
-  if (serverStatus === "offline") return <div className="app"><ServerOfflineScreen error={serverError} onRetry={retryServer} /></div>;
+  if (!booted) return <div className="center">Chargement de Scribe…</div>;
+  if (!me) return <Suspense fallback={<div className="center">Chargement de Scribe…</div>}><Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} /></Suspense>;
+  if (serverStatus === "offline") return <div className="app"><Suspense fallback={<div className="center">Chargement de Scribe…</div>}><ServerOfflineScreen error={serverError} onRetry={retryServer} /></Suspense></div>;
 
   const tabs: [Tab, string][] = me.role === "admin"
     ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"]]

@@ -1,5 +1,6 @@
 import { AlertCircle, Check, HardDriveDownload, Info, LoaderCircle, Pause, Play, X } from "lucide-react";
 import { clearTransfer, pauseTransfer, useTransferSnapshot } from "./transfer-store";
+import { supportsPersistentFilePicker, supportsPersistentFolderPicker } from "./transfer-source";
 import { fmtSize } from "./util";
 
 export default function TransferCenter({ onResume, onDetails }: { onResume: (scope: "me" | "shared") => void; onDetails: () => void }) {
@@ -16,7 +17,7 @@ export default function TransferCenter({ onResume, onDetails }: { onResume: (sco
       <div className="transfer-center-heading"><b>{heading}</b><span>{transfer.phase}</span></div>
       <div className="transfer-center-detail">{transfer.name} · {transfer.index + 1}/{transfer.total} · {fmtSize(transfer.bytesDone)} / {fmtSize(transfer.totalBytes)}</div>
       <div className="transfer-center-track"><i style={{ width: `${percent}%` }} /></div>
-      {!running && transfer.status !== "complete" && <p className="transfer-center-recovery">{transfer.sourceId ? "Source mémorisée : reprise possible sans rechoisir les fichiers." : "Choisis une fois la même source pour activer la reprise automatique."}</p>}
+      {!running && transfer.status !== "complete" && <p className="transfer-center-recovery">{transfer.sourceId ? "Source mémorisée : reprise possible sans rechoisir les fichiers." : (transfer.mode === "folder" ? supportsPersistentFolderPicker() : supportsPersistentFilePicker()) ? "Choisis une fois la même source pour activer la reprise automatique." : "Dans cette version, la source ne peut pas être mémorisée : rechoisis-la, les morceaux déjà envoyés seront repris depuis le serveur."}</p>}
     </div>
     <button className="transfer-details-button" onClick={onDetails} title="Ouvrir les détails du transfert"><Info size={15} /><span>Détails</span></button>
     {running

@@ -1,2 +1,2 @@
-// Adresse du serveur Scribe. Modifiable sans reconstruire le site (docs/config.js).
-window.SCRIBE_CONFIG = { api: "http://localhost:8787/api" };
+// Adresse API Scribe utilisée par l'application Tauri et le site web.
+window.SCRIBE_CONFIG = { api: "https://nath.tailffd3b0.ts.net:10000/api" };

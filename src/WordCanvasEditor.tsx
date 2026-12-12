@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Download, History, LoaderCircle, MoreHorizontal, Send, X } from "lucide-react";
+import { ArrowLeft, Download, History, LoaderCircle, MoreHorizontal, Send, Users, X } from "lucide-react";
 import { WordCanvas, type EditorHandle } from "@forevka/wordcanvas";
 import { diffWords } from "diff";
-import { A, type Me, type Version } from "./api";
+import { A, type Correction, type Me, type PresenceInfo, type PresenceUser, type ScribeErrorDetails, type Version } from "./api";
+import ShareDialog from "./ShareDialog";
 import type { Open } from "./App";
 import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
 import { docxToWordDocument } from "./word-document";
 
 type State = "loading" | "saved" | "dirty" | "saving" | "error";
-type Correction = { base: string; html: string; at: number; status: string } | null;
+type SaveConflict = { kind: "locked" | "conflict"; holderName?: string; currentMtime?: number } | null;
 
 const comicNeueFontUrl = (file: string) => {
   const base = new URL(import.meta.env.BASE_URL, document.baseURI);
@@ -100,15 +101,39 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [historyValue, setHistoryValue] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
-  const [correction, setCorrection] = useState<Correction>(null);
+  const [correction, setCorrection] = useState<Correction | null>(null);
   const [sentToTeacher, setSentToTeacher] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
+  // Collaboration (issue #4) : verrou d'édition à bail, présence, conflit explicite.
+  const baseMtime = useRef<number | null>(null);
+  const holdsLock = useRef(false);
+  const conflictRef = useRef(false);
+  // Rechargement interne (reprise du verrou, rechargement serveur) : le nouvel
+  // effet reprend le même verrou, il ne faut pas le libérer entre les deux.
+  const skipLeave = useRef(false);
+  const [presence, setPresence] = useState<PresenceInfo | null>(null);
+  const [lockedBy, setLockedBy] = useState<{ name: string; since: number } | null>(null);
+  const [lockLost, setLockLost] = useState(false);
+  const [conflict, setConflict] = useState<SaveConflict>(null);
+  const [showShare, setShowShare] = useState(false);
+  const [sharePath, setSharePath] = useState<string | null>(null);
+  const [copyBusy, setCopyBusy] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
+  const applyConflict = (next: SaveConflict) => { conflictRef.current = !!next; setConflict(next); };
+  const othersPresent = presence
+    ? [...presence.editors, ...presence.viewers, ...presence.correctors].filter((u) => u.userId !== me.id)
+    : [];
+  const presenceLabel = (u: PresenceUser) =>
+    `${u.name} ${u.mode === "correction" ? "corrige" : presence?.lock?.userId === u.userId ? "modifie" : "regarde"}`;
   const title = docTitle(open.name);
   const locKey = JSON.stringify(open.loc);
   const correctionId = useRef<string | undefined>(open.loc.share);
 
   const save = useCallback(async (forceSnapshot = false) => {
     if (!editable) return false;
+    // Un conflit affiché bloque toute nouvelle tentative : c'est le panneau de
+    // conflit qui décide (recharger, copie, historique), pas l'autosave.
+    if (conflictRef.current) return false;
     // Plusieurs actions peuvent demander une sauvegarde simultanément (autosave,
     // envoi à l’enseignant, ouverture de l’historique). Attendre l’écriture en
     // cours évite de partager ou restaurer un état périmé.
@@ -130,19 +155,38 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         if (!correctionId.current) throw new Error("Partage de correction introuvable");
         await A.saveCorrection(correctionId.current, serialized, correctionBase.current || serialized);
       } else if (isWordDocx(open.name)) {
-        await A.write(open.loc, await current.editor.exportDocx(), forceSnapshot);
-      } else await A.write(open.loc, serialized, forceSnapshot);
+        // Sauvegarde conditionnée à la version chargée : le serveur refuse (409)
+        // si le document a changé depuis, au lieu d'écraser silencieusement.
+        const result = await A.write(open.loc, await current.editor.exportDocx(), forceSnapshot, { baseMtime: baseMtime.current ?? undefined });
+        baseMtime.current = result.mtime;
+      } else {
+        const result = await A.write(open.loc, serialized, forceSnapshot, { baseMtime: baseMtime.current ?? undefined });
+        baseMtime.current = result.mtime;
+      }
       baseline.current = serialized; setState("saved"); setMessage("");
       if (correctionId.current) setCorrection(await A.correction(correctionId.current).catch(() => null));
       return true;
-    } catch (e) { setState("error"); setMessage((e as Error).message); return false; }
+    } catch (e) {
+      const details = (e as Error & { details?: ScribeErrorDetails }).details;
+      if (details?.code === "locked" || details?.code === "conflict") {
+        if (details.code === "locked" && details.holder) setLockedBy({ name: details.holder.name, since: details.holder.since });
+        applyConflict({ kind: details.code, holderName: details.holder?.name, currentMtime: details.currentMtime });
+        setState("error");
+        setMessage(details.code === "locked" ? `« ${details.holder?.name} » est en train de modifier ce document` : "Ce document a changé depuis son ouverture");
+        return false;
+      }
+      setState("error"); setMessage((e as Error).message); return false;
+    }
     finally { busy.current = false; }
   }, [corrector, editable, open.loc, open.name]);
 
   useEffect(() => {
     let active = true;
     let mounted: WordCanvas | null = null;
+    let beat: number | undefined;
+    let lockedByName: string | null = null;
     setState("loading"); setMessage(""); setLoadProgress(0);
+    holdsLock.current = false; setLockedBy(null); setLockLost(false); applyConflict(null); setPresence(null);
     (async () => {
       try {
         let serialized = isWordDocx(open.name) ? "" : await A.read(open.loc);
@@ -150,15 +194,42 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
           const currentShare = (await A.shares()).outgoing.find((share) => share.path === open.loc.path);
           correctionId.current = currentShare?.id;
           setSentToTeacher(!!currentShare?.toTeacher);
+          // Le partage ne se gère que pour mes propres documents (pas le tronc commun).
+          if (open.loc.scope !== "shared") setSharePath(open.loc.path);
+        } else if (open.loc.share) {
+          const owned = (await A.shares()).outgoing.find((share) => share.id === open.loc.share);
+          if (owned) setSharePath(owned.path);
         }
         const c = correctionId.current ? await A.correction(correctionId.current).catch(() => null) : null;
         if (!active || !host.current) return;
         setCorrection(c);
         const correctionPending = corrector && c?.status === "pending";
-        if (correctionPending) serialized = c.html;
+        if (correctionPending) serialized = c.corrected;
+        // Collaboration (issue #4) : présence et verrou avant d'ouvrir l'éditeur.
+        // La présence est un plus, pas un blocage : si le serveur ne répond pas,
+        // le document s'ouvre quand même et la sauvegarde reste gardée par la version.
+        if (!corrector && editable) {
+          try {
+            baseMtime.current = (await A.fileInfo(open.loc)).mtime;
+            const p = await A.presence(open.loc, "edit", baseMtime.current);
+            holdsLock.current = true;
+            if (active) setPresence(p);
+          } catch (e) {
+            const details = (e as Error & { details?: ScribeErrorDetails }).details;
+            if (details?.code === "locked" && details.holder) {
+              lockedByName = details.holder.name;
+              if (active) { setLockedBy({ name: details.holder.name, since: details.holder.since }); setPresence(await A.getPresence(open.loc).catch(() => null)); }
+            }
+          }
+        } else if (corrector) {
+          try { const p = await A.presence(open.loc, "correction"); if (active) setPresence(p); } catch { /* présence indisponible */ }
+        } else {
+          try { const p = await A.presence(open.loc, "view"); if (active) setPresence(p); } catch { /* présence indisponible */ }
+        }
+        if (!active || !host.current) return;
         mounted = new WordCanvas({
           container: host.current,
-          readonly: !editable,
+          readonly: !editable || !!lockedByName,
           fonts: wordCanvasFonts(),
           overrideDefaultStyles: { fontFamily: "Comic Sans MS", fontSizePx: 16 },
           onLoadProgress: (progress) => { if (active) setLoadProgress(Math.round(progress.percent * 100)); },
@@ -176,7 +247,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         if (!active) { mounted.destroy(); return; }
         runtime.current = { editor: mounted, handle };
         const initialDocument = JSON.stringify(handle.getDocument());
-        correctionBase.current = c?.base || initialDocument;
+        correctionBase.current = c?.submitted || initialDocument;
         baseline.current = initialDocument;
         setState("saved"); setLoadProgress(100);
         if (editable) {
@@ -189,15 +260,31 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
             for (const event of ["input", "keydown", "keyup", "paste", "cut", "pointerup", "blur"]) host.current?.removeEventListener(event, markDirty, true);
           };
         }
+        // Heartbeat : prolonge présence et verrou toutes les 10 s (bail de 30 s côté serveur).
+        beat = window.setInterval(() => {
+          void A.presenceHeartbeat(open.loc).then((p) => {
+            if (!active) return;
+            setPresence(p);
+            if (holdsLock.current && !p.holdsLock) {
+              holdsLock.current = false;
+              if (p.lock) setLockedBy({ name: p.lock.name, since: p.lock.since });
+              else setLockLost(true);
+            }
+          }).catch(() => { /* réseau coupé : le verrou expirera côté serveur, la sauvegarde reste gardée par la version */ });
+        }, 10_000);
       } catch (e) { if (active) { setState("error"); setMessage((e as Error).message); } }
     })();
     return () => {
-      active = false; window.clearTimeout(timer.current);
+      active = false; window.clearTimeout(timer.current); window.clearInterval(beat);
+      holdsLock.current = false;
+      // Un rechargement interne reprend le verrou dans le nouvel effet : ne pas le libérer ici.
+      if (!skipLeave.current) void A.presenceLeave(open.loc).catch(() => undefined);
+      skipLeave.current = false;
       (mounted as (WordCanvas & { __scribeCleanup?: () => void }) | null)?.__scribeCleanup?.();
       mounted?.destroy(); runtime.current = null;
       host.current?.replaceChildren();
     };
-  }, [locKey, editable, corrector, me.role, open.name, save]);
+  }, [locKey, editable, corrector, me.role, open.name, save, reloadToken]);
 
   const exportAs = async (format: "docx" | "pdf") => {
     try {
@@ -205,6 +292,8 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       if (!current) return;
       const blob = format === "docx" ? await current.exportDocx() : await current.exportPdf();
       download(`${title}.${format}`, blob, format === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      // Accusé de réception : l'export a été entièrement généré puis remis au navigateur.
+      setMessage(`Téléchargement terminé ✓ — ${title}.${format} (${fmtSize(blob.size)}) · ${fmtDate(Date.now())}`);
     } catch (e) { setMessage(`Export impossible : ${(e as Error).message}`); }
   };
   const previewVersion = async (at: number) => {
@@ -217,11 +306,11 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     catch (e) { const message = (e as Error).message; setHistoryError(message); setMessage(`Aperçu impossible : ${message}`); }
     finally { setHistoryLoading(false); }
   };
-  const openHistory = async () => {
+  const openHistory = async (skipSave = false) => {
     setVersions([]); setSelectedVersion(null); setHistoryValue("");
     setHistoryLoading(true);
     try {
-      if (editable && !corrector && !await save(true)) return;
+      if (editable && !corrector && !skipSave && !await save(true)) return;
       setHistoryCurrent(runtime.current ? JSON.stringify(runtime.current.handle.getDocument()) : "{}");
       const items = await A.versions(open.loc);
       setVersions(items);
@@ -250,22 +339,72 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       if (!await save(true)) return;
       correctionBase.current = baseline.current;
       const current = (await A.shares()).outgoing.find((share) => share.path === open.loc.path);
-      const result = await A.share(open.loc.path, current?.with || [], true, current?.mode || "view");
+      const result = await A.share(open.loc.path, current?.with || [], true, current?.mode || "view", true);
       correctionId.current = result.id;
       setSentToTeacher(true);
       setCorrection(await A.correction(result.id).catch(() => null));
       setMessage("Document envoyé à l’enseignant ✓");
     } catch (e) { setMessage((e as Error).message); }
   };
-  const correctionDiff = correction ? diffWords(documentWords(correction.base), documentWords(correction.html)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>) : null;
+  const rejectSubmission = async () => {
+    try {
+      if (!correctionId.current || !correction) return;
+      const comment = prompt("Motif du refus (facultatif, renvoyé à l’élève) :");
+      if (comment === null) return;
+      await A.rejectCorrection(correctionId.current, comment);
+      setCorrection({ ...correction, status: "rejected", ...(comment ? { comment } : {}) });
+      setMessage("Soumission refusée");
+    } catch (e) { setMessage((e as Error).message); }
+  };
+  const correctionDiff = correction ? diffWords(documentWords(correction.submitted), documentWords(correction.corrected)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>) : null;
+
+  // ── Résolution des conflits de collaboration (issue #4) ────────────────
+  const retryLock = async (rebuild: boolean) => {
+    try {
+      const p = await A.presence(open.loc, "edit", baseMtime.current ?? undefined);
+      holdsLock.current = true; setLockedBy(null); setLockLost(false); setPresence(p); setMessage("");
+      // L'éditeur a été construit en lecture seule quand le verrou était pris :
+      // il faut le reconstruire pour écrire (le document n'a pas été modifié, il est intact).
+      if (rebuild) { skipLeave.current = true; setReloadToken((t) => t + 1); }
+    } catch (e) {
+      const details = (e as Error & { details?: ScribeErrorDetails }).details;
+      if (details?.code === "locked" && details.holder) { setLockedBy({ name: details.holder.name, since: details.holder.since }); setMessage(`« ${details.holder.name} » est en train de modifier ce document`); }
+      else setMessage((e as Error).message);
+    }
+  };
+  const reloadFromServer = () => {
+    if (!confirm("Recharger la dernière version du serveur ? Tes modifications non enregistrées seront perdues.")) return;
+    applyConflict(null); setLockedBy(null); setLockLost(false); holdsLock.current = false;
+    skipLeave.current = true; setReloadToken((t) => t + 1);
+  };
+  const saveCopy = async () => {
+    const current = runtime.current;
+    if (!current || copyBusy) return;
+    setCopyBusy(true);
+    try {
+      // La copie va toujours dans l'espace personnel, même pour un document
+      // partagé ou du tronc commun : on ne suppose aucun droit d'écriture ailleurs.
+      const suffix = isWordDocx(open.name) ? ".docx" : ".word.json";
+      const base = `${title} (copie de ${me.name})`;
+      const siblings = await A.ls({ scope: "me", path: "" });
+      let name = `${base}${suffix}`, n = 2;
+      while (siblings.entries.some((e) => e.name === name)) name = `${base} (${n++})${suffix}`;
+      if (isWordDocx(open.name)) await A.write({ scope: "me", path: name }, await current.editor.exportDocx(), true);
+      else await A.write({ scope: "me", path: name }, JSON.stringify(current.handle.getDocument()), true);
+      setMessage(`Copie enregistrée dans ton espace : « ${name} » ✓`);
+    } catch (e) { setMessage(`Copie impossible : ${(e as Error).message}`); }
+    finally { setCopyBusy(false); }
+  };
 
   return <section className="canvas-word-editor">
     <div className="canvas-word-topbar">
-      <button onClick={async () => { if (editable && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
-      <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant · DOCX" : editable ? "Document DOCX · WordScribe" : "Lecture seule · DOCX"}</small></div></div>
+      <button onClick={async () => { if (editable && !conflictRef.current && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
+      <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant · DOCX" : editable ? "Document DOCX · WordScribe" : "Lecture seule · DOCX"}{open.ownerName ? ` · partagé par ${open.ownerName}` : ""}</small></div></div>
       <span className={`save-indicator st-${state}`}>{state === "loading" ? "Ouverture du document…" : state === "dirty" ? "Modifications en cours…" : state === "saving" ? "Enregistrement…" : state === "error" ? "Enregistrement impossible" : "Enregistré"}</span>
       {message && <span className={state === "error" ? "err" : "muted"}>{message}</span>}
+      {othersPresent.length > 0 && <span className="collab-presence" title={othersPresent.map(presenceLabel).join("\n")}><Users size={14} /> {othersPresent.map(presenceLabel).join(" · ")}</span>}
       <span className="grow" />
+      {me.role === "user" && sharePath && <button title="Inviter des personnes de ta feuille à collaborer sur ce document" onClick={() => setShowShare(true)}><Users size={15} /> Collaborer</button>}
       {editable && me.role === "user" && !open.loc.share && (sentToTeacher
         ? <span className="toolbar-sent"><Send size={14} /> Envoyé à l’enseignant</span>
         : <button className="toolbar-accent" onClick={() => void sendForCorrection()}><Send size={15} /> Envoyer en correction</button>)}
@@ -280,12 +419,25 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         </div>
       </details>
     </div>
-    {state === "loading" && <div className="word-load-progress"><i style={{ width: `${loadProgress}%` }} /></div>}
-    {correction?.status === "pending" && <div className="word-correction-banner">
-      <div><b>{corrector ? "Brouillon de correction" : "Ton enseignant a corrigé ce document"}</b><span>{corrector ? "Tes changements seront proposés à l’élève." : `Correction reçue le ${fmtDate(correction.at)}.`}</span></div>
-      <div className="word-correction-actions"><button onClick={() => setShowDiff((value) => !value)}>{showDiff ? "Masquer le détail" : "Voir les changements"}</button>{!corrector && me.role === "user" && correctionId.current && <button className="primary" onClick={async () => { try { const corrected = JSON.parse(correction.html); await runtime.current?.handle.setDocument(corrected); const current = runtime.current; if (!current) throw new Error("Éditeur indisponible"); if (isWordDocx(open.name)) await A.acceptCorrection(correctionId.current!, await current.editor.exportDocx()); else await A.acceptCorrection(correctionId.current!); baseline.current = JSON.stringify(current.handle.getDocument()); setCorrection({ ...correction, status: "accepted" }); setShowDiff(false); setMessage("Correction acceptée ✓"); } catch (e) { setMessage((e as Error).message); } }}>Accepter la correction</button>}</div>
+    {lockedBy && <div className="collab-banner" role="status">
+      <div><b>« {lockedBy.name} » est en train de modifier ce document</b><span>Tu peux le consulter. Tes modifications ne seront pas enregistrées tant que le document est verrouillé.</span></div>
+      <div className="collab-banner-actions"><button onClick={() => void retryLock(true)}>Réessayer de modifier</button></div>
     </div>}
-    {showDiff && correction && <pre className="word-diff-panel">{correctionDiff}</pre>}
+    {lockLost && !lockedBy && <div className="collab-banner" role="status">
+      <div><b>Ton verrou d’édition a expiré</b><span>La connexion a peut-être été coupée. Tes modifications sont gardées dans cet onglet, mais quelqu’un d’autre peut prendre le document entre-temps.</span></div>
+      <div className="collab-banner-actions"><button onClick={() => void retryLock(false)}>Reprendre la modification</button></div>
+    </div>}
+    {state === "loading" && <div className="word-load-progress"><i style={{ width: `${loadProgress}%` }} /></div>}
+    {(correction?.status === "pending" || correction?.status === "rejected" || (corrector && correction?.status === "submitted")) && correction && <div className="word-correction-banner">
+      <div><b>{corrector ? (correction.status === "submitted" ? "Soumission à corriger" : "Brouillon de correction") : correction.status === "rejected" ? "Correction refusée par l'enseignant" : "Ton enseignant a corrigé ce document"}</b><span>{corrector ? (correction.status === "submitted" ? "Modifie le document pour proposer une correction, ou refuse la soumission." : "Tes changements seront proposés à l’élève.") : correction.status === "rejected" ? (correction.comment ? `Motif : ${correction.comment}` : "Tu peux modifier le document puis le renvoyer.") : `Correction reçue le ${fmtDate(correction.at)}.`}</span></div>
+      <div className="word-correction-actions">
+        {correction.status === "pending" && <button onClick={() => setShowDiff((value) => !value)}>{showDiff ? "Masquer le détail" : "Voir les changements"}</button>}
+        {!corrector && me.role === "user" && correction.status === "pending" && correctionId.current && <button className="primary" onClick={async () => { try { const corrected = JSON.parse(correction.corrected); await runtime.current?.handle.setDocument(corrected); const current = runtime.current; if (!current) throw new Error("Éditeur indisponible"); if (isWordDocx(open.name)) await A.acceptCorrection(correctionId.current!, await current.editor.exportDocx()); else await A.acceptCorrection(correctionId.current!); baseline.current = JSON.stringify(current.handle.getDocument()); setCorrection({ ...correction, status: "accepted" }); setShowDiff(false); setMessage("Correction acceptée ✓"); } catch (e) { setMessage((e as Error).message); } }}>Accepter la correction</button>}
+        {!corrector && me.role === "user" && correction.status === "rejected" && <button className="primary" onClick={() => void sendForCorrection()}>Renvoyer en correction</button>}
+        {corrector && (correction.status === "submitted" || correction.status === "pending") && <button onClick={() => void rejectSubmission()}>Refuser</button>}
+      </div>
+    </div>}
+    {showDiff && correction?.status === "pending" && <pre className="word-diff-panel">{correctionDiff}</pre>}
     <div className="canvas-word-stage"><div ref={host} className="canvas-word-host" /></div>
     {versions && <div className="editor-overlay history-overlay" onClick={() => setVersions(null)}><aside className="editor-history-panel history-window" onClick={(event) => event.stopPropagation()}>
       <header className="history-shell-header">
@@ -320,6 +472,23 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         </div>
       </div>
     </aside></div>}
+    {conflict && <div className="editor-overlay collab-conflict-overlay"><aside className="editor-history-panel collab-conflict-panel" role="alertdialog" aria-label="Conflit de sauvegarde">
+      <header className="collab-conflict-header">
+        <div><small>{conflict.kind === "locked" ? "DOCUMENT VERROUILLÉ" : "CONFLIT DE SAUVEGARDE"}</small><b>{conflict.kind === "locked" ? "Document en cours de modification" : "Le document a changé depuis son ouverture"}</b></div>
+        <button onClick={() => applyConflict(null)} aria-label="Fermer le panneau de conflit"><X size={17} /></button>
+      </header>
+      <p>{conflict.kind === "locked"
+        ? `« ${conflict.holderName} » est en train de modifier ce document. Ton enregistrement a été refusé pour ne pas écraser ses changements.`
+        : "Ce document a été modifié par quelqu’un d’autre depuis son ouverture. Ton enregistrement a été refusé pour ne pas écraser ses changements."}</p>
+      <p className="muted">Tes modifications sont toujours dans cet onglet. Choisis comment continuer :</p>
+      <div className="collab-conflict-actions">
+        <button className="primary" onClick={() => reloadFromServer()}>Recharger la dernière version</button>
+        <button disabled={copyBusy} onClick={() => void saveCopy()}>{copyBusy ? "Enregistrement…" : "Enregistrer une copie dans mon espace"}</button>
+        <button onClick={() => { applyConflict(null); void openHistory(true); }}>Comparer avec l’historique</button>
+      </div>
+      <p className="muted"><small>Recharger abandonne tes modifications non enregistrées. La copie garde ton travail dans ton espace personnel.</small></p>
+    </aside></div>}
+    {showShare && sharePath && <ShareDialog path={sharePath} onClose={() => setShowShare(false)} />}
     {state === "loading" && <div className="word-loading-cover"><LoaderCircle className="spin" size={20} /> Chargement de WordScribe…</div>}
   </section>;
 }

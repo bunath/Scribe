@@ -37,6 +37,19 @@ Le navigateur envoie les fichiers **un par un**, sans charger le dossier complet
 
 ## Historique et restauration
 
+## Collaboration : présence et verrou d'édition (issue #4)
+
+Pas de coédition en direct : une seule personne modifie un document WordScribe à la fois.
+
+- `POST /api/presence` avec `{ mode: "edit" | "view" | "correction" }` : enregistre la présence et, en mode `edit`, prend le verrou d'édition. Si le verrou est détenu par un autre utilisateur vivant, la réponse est `409` avec le détenteur (`details.code = "locked"`) et l'appelant reste présent en consultation.
+- `POST /api/presence/heartbeat` : prolonge la présence et le verrou détenu (toutes les 10 s côté client). Un verrou expire après 30 s sans heartbeat (`LOCK_TTL_MS`) ; une présence après 60 s (`PRESENCE_TTL_MS`). Un verrou perdu ne se reprend jamais tout seul.
+- `POST /api/presence/leave` : quitte la présence et libère le verrou détenu.
+- `GET /api/presence` : verrou actuel, éditeurs, spectateurs et correcteurs du document.
+- `GET /api/file-info` : `mtime` et taille du fichier, lues par l'éditeur à l'ouverture.
+- `PUT /api/file?baseMtime=<mtime chargée>` : refuse avec `409` si le verrou est détenu par un autre utilisateur (`details.code = "locked"`) ou si le fichier a changé depuis la version chargée (`details.code = "conflict"`, avec `currentMtime`). La réponse de succès contient la `mtime` réelle du fichier, qui devient la nouvelle version de référence. Les événements (prise, refus, expiration, libération, conflit) sont journalisés avec le préfixe `[collab]`.
+- La correction de l'enseignant reste séparée : elle passe par `/api/correction`, sans verrou, et apparaît seulement comme présence `correction`.
+
+
 Les documents texte, tableurs et projets vidéo Scribe sont versionnés avant remplacement. Les instantanés sont compressés avec gzip, accompagnés de la date, de l’auteur, du rôle et de la taille originale. Ils sont conservés 21 jours : l’intervalle est rapproché au début, puis s’allonge pour limiter l’espace consommé. L’API nettoie les versions expirées au démarrage puis toutes les six heures.
 
 À ce stade, les fichiers binaires importés (images, audio, vidéo, archives, DOCX laissés tels quels, etc.) n’ont pas encore de restauration par version. Leur sauvegarde dépend donc du mécanisme de backup du volume. Les historiques sont des instantanés complets compressés, pas encore un journal de différences ; prévoir un budget disque en conséquence.

@@ -29,8 +29,9 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
         {canEdit && <label>Droits des personnes choisies
           <select value={mode} onChange={(e) => setMode(e.target.value as "view" | "edit")}>
             <option value="view">Lecture seule</option><option value="edit">Peuvent modifier</option></select></label>}
+        {canEdit && mode === "edit" && <p className="muted">En écriture, une seule personne modifie à la fois : les autres voient qui est en train d’écrire, et un enregistrement ne peut pas écraser le travail de quelqu’un d’autre.</p>}
         {!canEdit && <p className="muted">Les fichiers partagés sont accessibles en lecture et au téléchargement.</p>}
-        {canCorrect && <div className="correction-send-box"><div><b>À faire corriger ?</b><small>Envoie directement ce document texte à l’enseignant. Il le retrouvera dans l’onglet Corrections.</small></div><label className="check"><input type="checkbox" checked={teacher} onChange={(e) => setTeacher(e.target.checked)} /> Envoyer à l’enseignant pour correction</label></div>}
+        {canCorrect && <div className="correction-send-box"><div><b>À faire corriger ?</b><small>Envoie directement ce document à l’enseignant. Il le retrouvera dans l’onglet Corrections.</small></div><label className="check"><input type="checkbox" checked={teacher} onChange={(e) => setTeacher(e.target.checked)} /> Envoyer à l’enseignant pour correction</label></div>}
         {err && <p className="err">{err}</p>}
         <div className="row"><button onClick={onClose}>Annuler</button><button className="primary" onClick={save}>Enregistrer</button></div>
       </div>

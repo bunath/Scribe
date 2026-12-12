@@ -388,10 +388,9 @@ function normalizeCorrection(c) {
 const correctionStatusOf = (share) => normalizeCorrection(share?.correction)?.status || "submitted";
 const isCorrectionUnprocessed = (share) => share?.toTeacher &&
   (correctionStatusOf(share) === "submitted" || correctionStatusOf(share) === "pending");
-// Non traitée = envoyée mais pas encore corrigée par l'enseignant. Une fois corrigée (pending),
-// la copie figée et la correction préservent la soumission : l'élève peut supprimer sa source,
-// et accepter la correction la restaurera.
-const isCorrectionUntreated = (share) => share?.toTeacher && correctionStatusOf(share) === "submitted";
+// (La copie figée ne survit plus à une suppression par le propriétaire :
+// DELETE /api/file retire la soumission avec le fichier. Elle ne sert
+// qu'aux fichiers disparus hors de cette route.)
 
 // Historique : versions détaillées conservées 21 jours.
 const vDir = (t) => path.join(t.base, ".versions", crypto.createHash("sha1").update(t.rel).digest("hex").slice(0, 16));
@@ -586,36 +585,25 @@ app.delete("/api/file", auth, wrap(async (req, res) => {
   const t = target(req); needWrite(t);
   if (!t.rel) throw fail(400, "Impossible de supprimer la racine");
   if (t.fromSnapshot) throw fail(409, "Le fichier d'origine a déjà été supprimé ; la copie figée de la soumission est conservée pour l'enseignant");
-  // Une soumission non traitée ne peut pas être supprimée définitivement par l'élève :
-  // c'est à l'enseignant de la traiter ou de la retirer (DELETE /api/shares/:id).
+  // Le propriétaire peut supprimer son fichier même s'il est envoyé en
+  // correction ou partagé en collaboration : la suppression retire aussi
+  // la soumission et/ou le partage, pour que ni l'enseignant ni les
+  // collaborateurs ne voient plus un document supprimé. Les copies figées
+  // des soumissions retirées sont effacées avec elles.
+  let withdrawnShares = 0;
   if (!req.query.share && req.me.role === "user" && (req.query.scope || "me") === "me" && t.owner === req.me.id) {
     const deletedPath = t.rel.replace(/\\/g, "/").replace(/\/+$/, "");
-    const blocking = req.me.meta.shares.find((share) => share.owner === req.me.id && isCorrectionUntreated(share) &&
+    const affected = req.me.meta.shares.filter((share) => share.owner === req.me.id &&
       (share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
-    if (blocking) throw fail(409, "Ce document a été envoyé en correction et n'a pas encore été traité. Demande à ton enseignant de traiter ou de retirer la soumission avant de supprimer le fichier.");
-    // Un partage en collaboration ne doit pas disparaître sous les pieds du destinataire :
-    // tant qu'il existe, la source ne peut pas être supprimée. L'élève retire d'abord
-    // le partage (Partager → décocher les personnes), puis supprime le fichier.
-    // (Une soumission en correction traitée garde sa copie figée côté enseignant :
-    // seul le partage en collaboration bloque ici.)
-    const shared = req.me.meta.shares.find((share) => share.owner === req.me.id && share.with.length &&
-      (share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
-    if (shared) {
-      const names = shared.with.map((u) => req.me.meta.users[u]?.name || u).join(", ");
-      throw fail(409, `Ce document est partagé en collaboration avec ${names}. Retire le partage avant de le supprimer (Partager → décoche les personnes).`);
+    for (const share of affected) if (share.toTeacher) removeSubmissionSnapshot(req.me.sheet, share);
+    if (affected.length) {
+      req.me.meta.shares = req.me.meta.shares.filter((share) => !affected.includes(share));
+      withdrawnShares = affected.length;
     }
   }
   fs.rmSync(t.abs, { recursive: true, force: true });
-  // Supprimer aussi les partages dont le fichier (ou le dossier parent) vient d'être effacé,
-  // sauf les soumissions en correction : leur copie figée les garde visibles pour l'enseignant.
-  if (!req.query.share && req.me.role === "user" && (req.query.scope || "me") === "me" && t.owner === req.me.id) {
-    const deletedPath = t.rel.replace(/\\/g, "/").replace(/\/+$/, "");
-    const before = req.me.meta.shares.length;
-    req.me.meta.shares = req.me.meta.shares.filter((share) => share.owner !== req.me.id || share.toTeacher ||
-      !(share.path === deletedPath || share.path.startsWith(`${deletedPath}/`)));
-    if (req.me.meta.shares.length !== before) await saveMeta(req.me.sheet, req.me.meta);
-  }
-  invalidateFolderSizes(); res.json({ ok: true });
+  if (withdrawnShares) await saveMeta(req.me.sheet, req.me.meta);
+  invalidateFolderSizes(); res.json({ ok: true, withdrawnShares });
 }));
 app.get("/api/file", mediaAuth, wrap((req, res) => {
   const t = target(req);

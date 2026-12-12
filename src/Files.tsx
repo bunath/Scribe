@@ -334,15 +334,28 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   };
 
   const removeEntry = async (entry: Entry, path: string) => {
-    // Une soumission en correction non traitée bloque la suppression côté serveur ;
-    // on l'explique ici avant même la confirmation.
+    // Supprimer un fichier envoyé en correction ou partagé en collaboration
+    // retire aussi la soumission / le partage côté serveur : on le dit
+    // clairement avant de confirmer, au lieu de bloquer la suppression.
     if (me.role === "user" && scope === "me") {
       try {
         const outgoing = (await A.shares()).outgoing;
-        const blocking = outgoing.find((s) => s.toTeacher && (s.path === path || s.path.startsWith(`${path}/`)) &&
-          (!s.correction || s.correction.status === "submitted"));
-        if (blocking) { setErr("Ce document a été envoyé en correction et n'a pas encore été traité. Demande à ton enseignant de traiter ou de retirer la soumission avant de supprimer le fichier."); return; }
-      } catch { /* la vérification serveur reste le garde-fou */ }
+        const affected = outgoing.filter((s) => s.path === path || s.path.startsWith(`${path}/`));
+        const teacher = affected.some((s) => s.toTeacher);
+        const collabNames = [...new Set(affected.flatMap((s) => s.withNames || []))];
+        const lines = [`Supprimer « ${entry.name} » ?`];
+        if (teacher) lines.push("La soumission en correction sera aussi retirée : l’enseignant ne verra plus ce document.");
+        if (collabNames.length) lines.push(`Le partage en collaboration avec ${collabNames.join(", ")} sera aussi retiré : ces personnes ne verront plus ce document.`);
+        if (!confirm(lines.join("\n\n"))) return;
+      } catch {
+        // Si la vérification échoue, on demande la confirmation simple :
+        // le serveur reste le garde-fou.
+        if (!confirm(`Supprimer « ${entry.name} » ?`)) return;
+      }
+      let withdrawn = 0;
+      await run(async () => { withdrawn = (await A.del({ scope, path })).withdrawnShares || 0; });
+      if (withdrawn) setNotice(`« ${entry.name} » supprimé. La soumission en correction et/ou le partage en collaboration ${withdrawn > 1 ? "ont aussi été retirés" : "a aussi été retiré"}.`);
+      return;
     }
     if (confirm(`Supprimer « ${entry.name} » ?`)) void run(() => A.del({ scope, path }));
   };

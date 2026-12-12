@@ -3,12 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "scribe-"));
 process.env.WORKSPACE_CREATE_KEY = "k";
 // Baux courts pour tester l'expiration sans attendre les durées de production (30 s / 60 s).
 process.env.LOCK_TTL_MS = "300";
 process.env.PRESENCE_TTL_MS = "500";
+// /tmp est un tmpfs de 512 Mo : le garde-fou de 2 Go rendrait /upload/start
+// inutilisable en test (507). La reprise, pas le garde-fou, est testée ici.
+process.env.MIN_FREE_BYTES = "1024";
 const { app, pool } = await import("../src/index.js");
 // Sans ça, le pool MySQL garde la boucle d'événements active et `npm test` ne se termine jamais.
 after(async () => { await pool.end(); });
@@ -16,7 +20,7 @@ after(async () => { await pool.end(); });
 // Identifiants uniques par exécution : la suite peut tourner plusieurs fois sur la même base
 // sans collision sur les feuilles (ni faux échec, ni blocage en sortie).
 const RUN = Date.now().toString(36);
-const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
+const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_E = `E${RUN}`, SHEET_F = `F${RUN}`, SHEET_G = `G${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
 
 // --- DOCX minimal (ZIP stocké, construit à la main : pas de dépendance zip) ---
 const CRC_TABLE = (() => {
@@ -223,7 +227,7 @@ test("collaboration : verrou, présence et conflit de version", async () => {
   } finally { srv.close(); }
 });
 
-test("issue #5 : copie figée DOCX — suppression bloquée tant que non traitée, correction puis acceptation qui restaure", async () => {
+test("issue #5 : copie figée DOCX — suppression de la source retire la soumission, correction puis acceptation", async () => {
   const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
   const { j, getBytes, student: t, teacher: at } = await makeSheet(B, SHEET_B, "Léa Martin");
   try {
@@ -237,8 +241,19 @@ test("issue #5 : copie figée DOCX — suppression bloquée tant que non traité
     assert.equal(incoming[0].correction.status, "submitted");
     assert.equal(incoming[0].sourceDeleted, false);
     assert.ok(incoming[0].submission.size > 0);
-    // Suppression bloquée tant que la soumission n'est pas traitée.
-    assert.equal((await j("DELETE", "/file?path=devoir.docx", undefined, t)).status, 409);
+    // Supprimer la source retire aussi la soumission non traitée : l'enseignant
+    // ne voit plus un document supprimé (ni sa copie figée).
+    const deleted = await j("DELETE", "/file?path=devoir.docx", undefined, t);
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.withdrawnShares, 1);
+    incoming = (await j("GET", "/shares", undefined, at)).body.incoming;
+    assert.equal(incoming.length, 0, "la soumission est retirée avec le fichier supprimé");
+    // Renvoi pour la suite du test : correction puis acceptation.
+    assert.equal((await j("PUT", "/file?path=devoir.docx", undefined, t, original)).status, 200);
+    assert.equal((await j("POST", "/shares", { path: "devoir.docx", toTeacher: true }, t)).status, 200);
+    incoming = (await j("GET", "/shares", undefined, at)).body.incoming;
+    assert.equal(incoming.length, 1);
+    assert.equal(incoming[0].correction.status, "submitted");
     // Compat : l'ancien format {base, html} est accepté et relu en {submitted, corrected}.
     assert.equal((await j("PUT", `/correction?share=${incoming[0].id}`, { base: "ancien-base", html: "ancien-html" }, at)).status, 200);
     let c = (await j("GET", `/correction?share=${incoming[0].id}`, undefined, at)).body;
@@ -247,18 +262,17 @@ test("issue #5 : copie figée DOCX — suppression bloquée tant que non traité
     // Correction au nouveau format, base vide acceptée pour un DOCX.
     const sid = incoming[0].id;
     assert.equal((await j("PUT", `/correction?share=${sid}`, { submitted: "", corrected: JSON.stringify({ doc: "corrige" }) }, at)).status, 200);
-    // Une fois traitée (pending), l'élève peut supprimer sa source : la copie figée survit.
+    // Même corrigée (pending), supprimer la source retire la soumission.
     assert.equal((await j("DELETE", "/file?path=devoir.docx", undefined, t)).status, 200);
     incoming = (await j("GET", "/shares", undefined, at)).body.incoming;
-    assert.equal(incoming.length, 1, "la soumission reste visible après suppression de la source");
-    assert.equal(incoming[0].sourceDeleted, true);
-    assert.equal(incoming[0].hasSnapshot, true);
-    const snap = await getBytes(`/file?share=${sid}`, at);
-    assert.equal(snap.status, 200);
-    assert.deepEqual(snap.bytes, original, "la copie figée est l'original envoyé");
-    // Accepter restaure le fichier vivant avec le DOCX corrigé.
+    assert.equal(incoming.length, 0, "la soumission corrigée est aussi retirée avec le fichier");
+    // Renvoi, correction puis acceptation : le fichier vivant est mis à jour.
+    assert.equal((await j("PUT", "/file?path=devoir.docx", undefined, t, original)).status, 200);
+    assert.equal((await j("POST", "/shares", { path: "devoir.docx", toTeacher: true }, t)).status, 200);
+    const sid2 = (await j("GET", "/shares", undefined, at)).body.incoming[0].id;
+    assert.equal((await j("PUT", `/correction?share=${sid2}`, { submitted: "", corrected: JSON.stringify({ doc: "corrige" }) }, at)).status, 200);
     const docxType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-    assert.equal((await j("POST", `/correction/accept?share=${sid}`, undefined, t, corrected, docxType)).status, 200);
+    assert.equal((await j("POST", `/correction/accept?share=${sid2}`, undefined, t, corrected, docxType)).status, 200);
     const restored = await getBytes("/file?path=devoir.docx", t);
     assert.equal(restored.status, 200);
     assert.deepEqual(restored.bytes, corrected);
@@ -266,7 +280,7 @@ test("issue #5 : copie figée DOCX — suppression bloquée tant que non traité
     assert.equal(incoming[0].sourceDeleted, false);
     assert.equal(incoming[0].correction.status, "accepted");
     // Une correction acceptée ne peut plus être acceptée une seconde fois.
-    assert.equal((await j("POST", `/correction/accept?share=${sid}`, undefined, t, corrected, docxType)).status, 400);
+    assert.equal((await j("POST", `/correction/accept?share=${sid2}`, undefined, t, corrected, docxType)).status, 400);
   } finally { srv.close(); }
 });
 
@@ -284,9 +298,9 @@ test("issue #5 : refus avec commentaire, renvoi, retrait enseignant, renommage c
     let outgoing = (await j("GET", "/shares", undefined, t)).body.outgoing;
     assert.equal(outgoing[0].correction.status, "rejected");
     assert.equal(outgoing[0].correction.comment, "À refaire");
-    // Après refus, l'élève peut supprimer sa source ; la soumission reste visible.
+    // Après refus, supprimer la source retire aussi la soumission refusée.
     assert.equal((await j("DELETE", "/file?path=redac.docx", undefined, t)).status, 200);
-    assert.equal((await j("GET", "/shares", undefined, at)).body.incoming.length, 1);
+    assert.equal((await j("GET", "/shares", undefined, at)).body.incoming.length, 0);
     // Renvoi explicite : nouveau cycle, source de nouveau présente.
     assert.equal((await j("PUT", "/file?path=redac.docx", undefined, t, minimalDocx("Rédaction v2"))).status, 200);
     assert.equal((await j("POST", "/shares", { path: "redac.docx", toTeacher: true, resend: true }, t)).status, 200);
@@ -351,22 +365,22 @@ test("correction DOCX : envoi, correction enseignant, acceptation", async () => 
   } finally { srv.close(); }
 });
 
-test("partages : collaboration et correction distingués ; suppression d'un fichier partagé bloquée", async () => {
+test("partages : collaboration et correction distingués ; suppression d'un fichier partagé retire le partage", async () => {
   const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
   const j = async (m, u, body, tok, raw, contentType) => {
     const r = await fetch(B + u, { method: m, headers: { ...(tok ? { authorization: `Bearer ${tok}` } : {}), ...(body ? { "content-type": "application/json" } : {}), ...(contentType ? { "content-type": contentType } : {}) }, body: raw ?? (body ? JSON.stringify(body) : undefined) });
     return { status: r.status, body: await r.text().then((t) => { try { return JSON.parse(t); } catch { return t; } }) };
   };
   try {
-    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_D, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_G, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
     const [lea, hugo] = ws.users;
     const login = async (user, code) => {
-      const first = (await j("POST", "/login", { sheet: SHEET_D, user: user.user, secret: code })).body;
+      const first = (await j("POST", "/login", { sheet: SHEET_G, user: user.user, secret: code })).body;
       await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
-      return (await j("POST", "/login", { sheet: SHEET_D, user: user.user, secret: "nouveaumdp1" })).body.token;
+      return (await j("POST", "/login", { sheet: SHEET_G, user: user.user, secret: "nouveaumdp1" })).body.token;
     };
     const tLea = await login(lea, lea.code), tHugo = await login(hugo, hugo.code);
-    const tProf = (await j("POST", "/login", { sheet: SHEET_D, user: "prof", secret: "12345678" })).body.token;
+    const tProf = (await j("POST", "/login", { sheet: SHEET_G, user: "prof", secret: "12345678" })).body.token;
     const docx = minimalDocx("Devoir");
     const sharesOf = async (tok) => (await j("GET", "/shares", undefined, tok)).body;
 
@@ -403,16 +417,73 @@ test("partages : collaboration et correction distingués ; suppression d'un fich
     assert.deepEqual(mixteOut.withNames, ["Hugo Petit"]);
     assert.equal(mixteOut.teacherName, "Enseignant");
 
-    // 4) Supprimer la source d'un partage en collaboration est bloqué : le document
-    // ne doit pas disparaître de « Partagés avec moi » chez le destinataire.
-    const blocked = await j("DELETE", "/file?path=collab.docx", undefined, tLea);
-    assert.equal(blocked.status, 409);
-    assert.match(blocked.body.error, /Hugo Petit/);
-    assert.ok((await sharesOf(tHugo)).incoming.some((s) => s.path === "collab.docx"),
-      "le document reste visible chez le destinataire tant que le partage existe");
-    // Après retrait du partage, la suppression redevient possible et le document disparaît.
-    assert.equal((await j("POST", "/shares", { path: "collab.docx", withUsers: [], toTeacher: false, mode: "view" }, tLea)).status, 200);
-    assert.equal((await j("DELETE", "/file?path=collab.docx", undefined, tLea)).status, 200);
-    assert.ok(!(await sharesOf(tHugo)).incoming.some((s) => s.path === "collab.docx"));
+    // 4) Supprimer la source retire aussi le partage en collaboration : le
+    // document disparaît de « Partagés avec moi » chez le destinataire.
+    const deleted = await j("DELETE", "/file?path=collab.docx", undefined, tLea);
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.withdrawnShares, 1);
+    assert.ok(!(await sharesOf(tHugo)).incoming.some((s) => s.path === "collab.docx"),
+      "le document ne doit plus être visible chez le destinataire");
+  } finally { srv.close(); }
+});
+
+test("import par morceaux : reprise à l'offset serveur après interruption", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  const { j, getBytes, student: t } = await makeSheet(B, SHEET_E, "Léa Martin");
+  try {
+    const content = Buffer.from("abcdefghij".repeat(1000)); // 10 000 octets
+    const size = content.length, lastModified = 1700000000000;
+    const start = await j("POST", "/upload/start?scope=me&path=video.mp4", { size, lastModified }, t);
+    assert.equal(start.status, 200);
+    assert.equal(start.body.offset, 0);
+    assert.equal(start.body.resumed, false);
+    const id = start.body.id;
+    const chunk = async (offset, buf) => {
+      const hash = crypto.createHash("sha256").update(buf).digest("hex");
+      const r = await fetch(`${B}/upload/${id}/chunk?offset=${offset}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${t}`, "x-chunk-sha256": hash },
+        body: buf,
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    // Premier morceau, puis interruption simulée (nouveau start).
+    const first = await chunk(0, content.subarray(0, 4000));
+    assert.equal(first.status, 200);
+    assert.equal(first.body.offset, 4000);
+    const resumed = await j("POST", "/upload/start?scope=me&path=video.mp4", { size, lastModified }, t);
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.body.id, id);
+    assert.equal(resumed.body.offset, 4000);
+    assert.equal(resumed.body.resumed, true);
+    // Un morceau au mauvais offset est refusé (409), pas écrit.
+    assert.equal((await chunk(0, content.subarray(0, 100))).status, 409);
+    const second = await chunk(4000, content.subarray(4000));
+    assert.equal(second.status, 200);
+    assert.equal(second.body.offset, 10000);
+    assert.equal((await j("POST", `/upload/${id}/complete`, {}, t)).status, 200);
+    const got = await getBytes("/file?path=video.mp4", t);
+    assert.equal(got.status, 200);
+    assert.deepEqual(got.bytes, content);
+    // Après complétion, un nouveau start reconnaît le fichier terminé.
+    const done = await j("POST", "/upload/start?scope=me&path=video.mp4", { size, lastModified }, t);
+    assert.equal(done.body.completed, true);
+    assert.equal(done.body.offset, size);
+  } finally { srv.close(); }
+});
+
+test("suppression d'un dossier retire les soumissions qu'il contient", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  const { j, student: t, teacher: at } = await makeSheet(B, SHEET_F, "Léa Martin");
+  try {
+    assert.equal((await j("POST", "/mkdir?path=dossier", {}, t)).status, 200);
+    assert.equal((await j("PUT", "/file?path=dossier/devoir.docx", undefined, t, minimalDocx("Devoir"))).status, 200);
+    assert.equal((await j("POST", "/shares", { path: "dossier/devoir.docx", toTeacher: true }, t)).status, 200);
+    assert.equal((await j("GET", "/shares", undefined, at)).body.incoming.length, 1);
+    const deleted = await j("DELETE", "/file?path=dossier", undefined, t);
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.withdrawnShares, 1);
+    assert.equal((await j("GET", "/shares", undefined, at)).body.incoming.length, 0);
+    assert.equal((await j("GET", "/file?path=dossier/devoir.docx", undefined, t)).status, 404);
   } finally { srv.close(); }
 });

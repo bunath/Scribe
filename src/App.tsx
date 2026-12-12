@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { A, hasToken, logout, rememberSheetName, type Loc, type Me } from "./api";
-import StartupScreen from "./StartupScreen";
 import TransferCenter from "./TransferCenter";
 import { checkForUpdate } from "./update";
 import { getTransferSnapshot, markTransferOffline, useTransferSnapshot } from "./transfer-store";
@@ -11,11 +10,16 @@ type Tab = "me" | "shared" | "incoming" | "corrections" | "admin" | "downloads";
 type ServerStatus = "checking" | "online" | "offline";
 export type Open = { loc: Loc; name: string; canWrite: boolean; ownerName?: string };
 
-/** Budget réseau du démarrage (issue #2) : le premier écran (login ou app)
- *  apparaît au plus 2 s après le lancement, même si la restauration de
- *  session est toujours en cours. La connexion continue en arrière-plan et
- *  bascule vers l'app ou l'état hors ligne quand elle se termine. */
-const BOOT_NETWORK_BUDGET_MS = 2_000;
+/** Premier écran utile dès que React est monté (voir Pieride) : ni le
+ *  serveur ni la session ne bloquent l'affichage. La vérification du
+ *  serveur et la restauration de session continuent en arrière-plan et
+ *  basculent vers l'app, le login ou l'état hors ligne quand elles se
+ *  terminent. Il n'y a plus d'écran de démarrage bloquant : l'ancien
+ *  StartupScreen restait affiché pendant toute la vérification et donnait
+ *  l'impression d'un démarrage long, alors que le blocage venait du réseau
+ *  derrière lui. Avant React, c'est le pré-démarrage léger de index.html
+ *  (sans asset, peint immédiatement) qui s'affiche — jamais un écran noir. */
+const BOOT_DELAY_MS = 120;
 
 const WordCanvasEditor = lazy(() => import("./WordCanvasEditor"));
 const Admin = lazy(() => import("./Admin"));
@@ -25,17 +29,15 @@ const Login = lazy(() => import("./Login"));
 const SharedWithMe = lazy(() => import("./SharedWithMe"));
 const Viewer = lazy(() => import("./Viewer"));
 // Écrans secondaires (issue #2) : chargés à la demande uniquement, comme les
-// autres écrans. Seuls StartupScreen et TransferCenter restent synchrones.
+// autres écrans. Seul TransferCenter reste synchrone.
 const TransferDetails = lazy(() => import("./TransferDetails"));
 const ServerOfflineScreen = lazy(() => import("./ServerOfflineScreen"));
 
 export default function App() {
   const desktop = isTauri();
   const [me, setMe] = useState<Me | null>(null);
-  const [checking, setChecking] = useState(hasToken());
+  const [, setChecking] = useState(hasToken());
   const [booted, setBooted] = useState(false);
-  const [initialConnectionDone, setInitialConnectionDone] = useState(false);
-  const [startupStage, setStartupStage] = useState<"splash" | "checking">("splash");
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [serverError, setServerError] = useState("");
   const [tab, setTab] = useState<Tab>("me");
@@ -60,10 +62,9 @@ export default function App() {
     }
     finally { setChecking(false); }
   }, []);
-  const connectServer = useCallback(async (startup = false) => {
+  const connectServer = useCallback(async () => {
     setServerStatus("checking");
     setServerError("");
-    if (startup) setStartupStage("checking");
     let restoredSession = false;
     try {
       if (hasToken() && !meRef.current) {
@@ -83,7 +84,7 @@ export default function App() {
       setServerStatus("online");
     } catch (error) {
       setServerStatus("offline"); setServerError((error as Error).message);
-    } finally { setChecking(false); if (startup) setInitialConnectionDone(true); }
+    } finally { setChecking(false); }
   }, [load]);
   const retryServer = useCallback(() => { void connectServer(); }, [connectServer]);
   useEffect(() => {
@@ -100,19 +101,13 @@ export default function App() {
     return () => { cancelled = true; };
   }, [desktop]);
   useEffect(() => {
-    void connectServer(true);
-    // Let the login screen appear while health checks run in the background.
+    void connectServer();
+    // Premier écran utile dès que React est monté : on n'attend plus la
+    // fin de la vérification serveur/session (elle continue en arrière-plan).
     const timer = window.setTimeout(() => {
       setBooted(true);
-      if (!hasToken()) setInitialConnectionDone(true);
-    }, 120);
-    // Échéance de démarrage (issue #2) : passé ce délai, le premier écran
-    // s'affiche quoi qu'il arrive — connectServer continue en arrière-plan.
-    const bootDeadline = window.setTimeout(() => {
-      performance.mark("scribe:boot-deadline");
-      setInitialConnectionDone(true);
-    }, BOOT_NETWORK_BUDGET_MS);
-    return () => { window.clearTimeout(timer); window.clearTimeout(bootDeadline); };
+    }, BOOT_DELAY_MS);
+    return () => { window.clearTimeout(timer); };
   }, [connectServer]);
   useEffect(() => {
     if (!booted) return;
@@ -168,9 +163,9 @@ export default function App() {
     return () => { active = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [booted, me]);
 
-  if (!booted || (!initialConnectionDone && serverStatus === "checking")) return <StartupScreen stage={startupStage} />;
-  if (!me) return <Suspense fallback={<StartupScreen stage="checking" />}><Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} /></Suspense>;
-  if (serverStatus === "offline") return <div className="app"><Suspense fallback={<StartupScreen stage="checking" />}><ServerOfflineScreen error={serverError} onRetry={retryServer} /></Suspense></div>;
+  if (!booted) return <div className="center">Chargement de Scribe…</div>;
+  if (!me) return <Suspense fallback={<div className="center">Chargement de Scribe…</div>}><Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} /></Suspense>;
+  if (serverStatus === "offline") return <div className="app"><Suspense fallback={<div className="center">Chargement de Scribe…</div>}><ServerOfflineScreen error={serverError} onRetry={retryServer} /></Suspense></div>;
 
   const tabs: [Tab, string][] = me.role === "admin"
     ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"]]

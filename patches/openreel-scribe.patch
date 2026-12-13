@@ -323,6 +323,117 @@ index f1cea80..a9ec437 100644
            <EditorInterface />
          </Suspense>
        )}
+diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx
+index c6c4edb..95b4559 100644
+--- a/apps/web/src/App.tsx
++++ b/apps/web/src/App.tsx
+@@ -25,6 +25,7 @@ import { toast } from "./stores/notification-store";
+ import { useSceneDetectionDialogStore } from "./stores/scene-detection-dialog-store";
+ import { translateNow } from "@openreel/i18n/translate";
+ import { isScribeEmbedded } from "./scribe-embed";
++import { createScribePackage, importScribePackage } from "./services/scribe-package";
+ 
+ // Polls accepted KieAI generations; loads after first paint so the poller and the KieAI client are not in the startup chunk.
+ const KieAIPollerHost = lazy(() => import("./hooks/KieAIPollerHost"));
+@@ -82,7 +83,7 @@ const PRESET_DIMENSIONS: Record<string, SocialMediaCategory> = {
+ };
+ 
+ type ScribeReference = { scope: "me" | "shared"; path: string };
+-type ScribeMessage = { type?: string; project?: Project | null; name?: string; mediaId?: string; path?: string; url?: string; blob?: Blob; kind?: "video" | "audio" | "image"; size?: number; reference?: ScribeReference };
++type ScribeMessage = { type?: string; project?: Project | null; name?: string; mediaId?: string; path?: string; url?: string; blob?: Blob; kind?: "video" | "audio" | "image"; size?: number; reference?: ScribeReference; requestId?: string; removed?: { mediaId?: string; name?: string; scribeFile?: string }[] };
+ 
+ function inspectLinkedMedia(url: string, type: "video" | "audio" | "image"): Promise<{ duration: number; width: number; height: number }> {
+   return new Promise((resolve) => {
+@@ -164,6 +165,24 @@ function App() {
+     let loadedProjectId: string | null = null;
+     const sentMedia = new Set<string>();
+     const requestedMedia = new Set<string>();
++    const previousMedia = new Map<string, { name: string; scribeFile?: string }>();
++
++    // Signale à Scribe les médias retirés de la bibliothèque : Scribe
++    // propose alors de retirer aussi leur fichier du dossier du projet.
++    // Ne signale rien au chargement (tout le projet change) : la carte est
++    // réinitialisée à chaque SCRIBE_LOAD.
++    const reportRemovedMedia = () => {
++      if (!active || !loadedProjectId) return;
++      const current = useProjectStore.getState().project;
++      if (current.id !== loadedProjectId) return;
++      const currentIds = new Set(current.mediaLibrary.items.map((item) => item.id));
++      const removed = [...previousMedia.entries()]
++        .filter(([id]) => !currentIds.has(id))
++        .map(([id, info]) => ({ mediaId: id, name: info.name, ...(info.scribeFile ? { scribeFile: info.scribeFile } : {}) }));
++      previousMedia.clear();
++      for (const item of current.mediaLibrary.items) previousMedia.set(item.id, { name: item.name, scribeFile: item.scribeFile });
++      if (removed.length) sendToScribe({ type: "SCRIBE_MEDIA_REMOVED", removed });
++    };
+ 
+     const sendSnapshot = () => {
+       if (!active || !loadedProjectId) return;
+@@ -209,6 +228,8 @@ function App() {
+           createNewProject(message.name || "Nouveau montage Scribe");
+           loadedProjectId = useProjectStore.getState().project.id;
+         }
++        previousMedia.clear();
++        for (const item of useProjectStore.getState().project.mediaLibrary.items) previousMedia.set(item.id, { name: item.name, scribeFile: item.scribeFile });
+         navigate("editor");
+         window.setTimeout(sendSnapshot, 500);
+         return;
+@@ -286,6 +307,47 @@ function App() {
+         return;
+       }
+ 
++      if (message.type === "SCRIBE_PACKAGE_EXPORT" && message.requestId) {
++        const requestId = message.requestId;
++        void (async () => {
++          try {
++            const blob = await createScribePackage(useProjectStore.getState().getFullProject());
++            sendToScribe({ type: "SCRIBE_PACKAGE_EXPORTED", requestId, blob });
++          } catch (error) {
++            const detail = error instanceof Error ? error.message : String(error);
++            const relink = /Relink “(.+?)”/.exec(detail)?.[1];
++            sendToScribe({
++              type: "SCRIBE_PACKAGE_ERROR",
++              requestId,
++              message: relink
++                ? `Média manquant : ${relink}. Réimporte-le avant d'exporter le projet.`
++                : `Export du projet impossible : ${detail}`,
++            });
++          }
++        })();
++        return;
++      }
++
++      if (message.type === "SCRIBE_PACKAGE_IMPORT" && message.requestId && message.blob instanceof Blob) {
++        const requestId = message.requestId;
++        void (async () => {
++          try {
++            const project = await importScribePackage(message.blob!);
++            loadedProjectId = project.id;
++            sentMedia.clear();
++            requestedMedia.clear();
++            previousMedia.clear();
++            useProjectStore.getState().loadProject(project);
++            for (const item of project.mediaLibrary.items) previousMedia.set(item.id, { name: item.name, scribeFile: item.scribeFile });
++            sendToScribe({ type: "SCRIBE_PACKAGE_IMPORTED", requestId });
++            window.setTimeout(sendSnapshot, 500);
++          } catch (error) {
++            sendToScribe({ type: "SCRIBE_PACKAGE_ERROR", requestId, message: `Import du projet impossible : ${error instanceof Error ? error.message : String(error)}` });
++          }
++        })();
++        return;
++      }
++
+       if (message.type === "SCRIBE_MEDIA_URL" && message.mediaId && typeof message.url === "string") {
+         let validUrl: URL;
+         try { validUrl = new URL(message.url); } catch { return; }
+@@ -308,6 +370,7 @@ function App() {
+       if (state.project === previous.project) return;
+       if (loadedProjectId && state.project.id === loadedProjectId) {
+         requestProjectMedia(state.project);
++        reportRemovedMedia();
+         window.clearTimeout(dirtyTimer);
+         dirtyTimer = window.setTimeout(sendSnapshot, 350);
+       }
 diff --git a/apps/web/src/components/editor/EditorActionRail.tsx b/apps/web/src/components/editor/EditorActionRail.tsx
 index 5f016af..99821dd 100644
 --- a/apps/web/src/components/editor/EditorActionRail.tsx
@@ -1240,3 +1351,166 @@ index 15464f4..98317cd 100644
    /**
     * Desktop: this file is decoded by the native (ffmpeg) path because WebCodecs cannot read its codec
 
+diff --git a/apps/web/src/services/scribe-package.test.ts b/apps/web/src/services/scribe-package.test.ts
+new file mode 100644
+index 0000000..395fda4
+--- /dev/null
++++ b/apps/web/src/services/scribe-package.test.ts
+@@ -0,0 +1,92 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { Blob as NodeBlob } from "node:buffer";
++import type { MediaItem } from "@openreel/core";
++import { createEmptyProject } from "../stores/project/project-helpers";
++import {
++  createScribePackage,
++  importScribePackage,
++  resolveScribePackageMedia,
++  stripScribeMediaLinks,
++} from "./scribe-package";
++
++beforeEach(() => {
++  vi.stubGlobal("Blob", NodeBlob);
++});
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++});
++
++function fixture() {
++  const project = createEmptyProject("Projet Scribe");
++  const item: MediaItem = {
++    id: "media",
++    name: "source.mp4",
++    type: "video",
++    fileHandle: null,
++    blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "video/mp4" }),
++    thumbnailUrl: null,
++    waveformData: null,
++    originalUrl: "https://scribe.example/file?ticket=abc",
++    scribeFile: "media-source.mp4",
++    scribeReference: { scope: "me", path: "source.mp4" },
++    metadata: {
++      duration: 2,
++      width: 640,
++      height: 360,
++      frameRate: 24,
++      codec: "h264",
++      sampleRate: 48000,
++      channels: 2,
++      fileSize: 4,
++    },
++  };
++  return { ...project, mediaLibrary: { items: [item] } };
++}
++
++describe("scribe-package", () => {
++  it("stripScribeMediaLinks retire les liens Scribe et l'URL temporaire, garde le reste", () => {
++    const stripped = stripScribeMediaLinks(fixture());
++    const item = stripped.mediaLibrary.items[0];
++    expect(item.scribeFile).toBeUndefined();
++    expect(item.scribeReference).toBeUndefined();
++    expect(item.originalUrl).toBeUndefined();
++    expect(item.id).toBe("media");
++    expect(item.name).toBe("source.mp4");
++    expect(item.blob).toBeInstanceOf(Blob);
++  });
++
++  it("resolveScribePackageMedia : blob local d'abord, sinon URL Scribe, sinon null", async () => {
++    const withBlob = fixture().mediaLibrary.items[0];
++    expect(await resolveScribePackageMedia(withBlob)).toBe(withBlob.blob);
++
++    const fetched = new Blob(["fetched"]);
++    const fetchMock = vi.fn(async () => ({ ok: true, blob: async () => fetched }));
++    vi.stubGlobal("fetch", fetchMock);
++    const linked = { ...withBlob, blob: null };
++    expect(await resolveScribePackageMedia(linked)).toBe(fetched);
++    expect(fetchMock).toHaveBeenCalledWith("https://scribe.example/file?ticket=abc");
++
++    fetchMock.mockResolvedValueOnce({ ok: false, blob: async () => fetched });
++    expect(await resolveScribePackageMedia(linked)).toBeNull();
++    expect(await resolveScribePackageMedia({ ...linked, originalUrl: undefined })).toBeNull();
++  });
++
++  it("export puis import : copie indépendante, octets conservés, sans lien Scribe", async () => {
++    const project = fixture();
++    const archive = await createScribePackage(project);
++    const imported = await importScribePackage(archive);
++    expect(imported.id).not.toBe(project.id);
++    const item = imported.mediaLibrary.items[0];
++    expect(item.id).not.toBe("media");
++    expect(item.scribeFile).toBeUndefined();
++    expect(item.scribeReference).toBeUndefined();
++    expect([...new Uint8Array(await item.blob!.arrayBuffer())]).toEqual([1, 2, 3, 4]);
++  });
++
++  it("importScribePackage refuse un fichier qui n'est pas un paquet", async () => {
++    await expect(importScribePackage(new Blob(["pas un paquet"]))).rejects.toThrow(
++      "not an OpenReel project backup",
++    );
++  });
++});
+diff --git a/apps/web/src/services/scribe-package.ts b/apps/web/src/services/scribe-package.ts
+new file mode 100644
+index 0000000..9b0a1fe
+--- /dev/null
++++ b/apps/web/src/services/scribe-package.ts
+@@ -0,0 +1,59 @@
++import type { MediaItem, Project } from "@openreel/core";
++import {
++  copyPackagedProject,
++  createProjectPackage,
++  readProjectPackageContents,
++} from "./project-package";
++
++// Export / import portable d'un projet en mode intégré Scribe (format
++// OREELPACK01, le même que « Download backup » d'OpenReel) :
++// - export : les octets des médias sont lus depuis Scribe (URL temporaire
++//   du média, rafraîchie par le pont) ou depuis le blob local ;
++// - import : le paquet est ouvert comme une copie indépendante, puis ses
++//   médias sont renvoyés à Scribe par le pont (SCRIBE_MEDIA) qui les
++//   enregistre dans le dossier d'assets du projet.
++
++/** Retire les liens Scribe d'un projet : après un import, les médias du
++ *  paquet sont des blobs à renvoyer à Scribe, pas des fichiers existants.
++ *  L'URL d'origine est effacée aussi : c'était un lien temporaire expiré. */
++export function stripScribeMediaLinks(project: Project): Project {
++  return {
++    ...project,
++    mediaLibrary: {
++      ...project.mediaLibrary,
++      items: project.mediaLibrary.items.map((item) => {
++        const { scribeFile: _file, scribeReference: _ref, originalUrl: _url, ...rest } = item;
++        return rest;
++      }),
++    },
++  };
++}
++
++/** Octets d'un média pour l'export : blob local, sinon téléchargement de
++ *  son URL Scribe temporaire. `null` si le média est indisponible. */
++export async function resolveScribePackageMedia(item: MediaItem): Promise<Blob | null> {
++  if (item.blob instanceof Blob) return item.blob;
++  if (typeof item.originalUrl === "string" && /^https?:\/\//.test(item.originalUrl)) {
++    try {
++      const response = await fetch(item.originalUrl);
++      if (!response.ok) return null;
++      return await response.blob();
++    } catch {
++      return null;
++    }
++  }
++  return null;
++}
++
++/** Paquet portable (.oreelpack) du projet, avec tous ses médias. */
++export async function createScribePackage(project: Project): Promise<Blob> {
++  return createProjectPackage(project, { resolveMedia: resolveScribePackageMedia });
++}
++
++/** Ouvre un paquet comme une copie indépendante, prête à être chargée dans
++ *  l'éditeur : nouveaux identifiants (jamais d'écrasement de l'original),
++ *  médias sous forme de blobs, sans lien Scribe. */
++export async function importScribePackage(file: Blob): Promise<Project> {
++  const { project } = await readProjectPackageContents(file);
++  return stripScribeMediaLinks(copyPackagedProject(project));
++}

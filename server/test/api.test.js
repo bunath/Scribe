@@ -20,7 +20,7 @@ after(async () => { await pool.end(); });
 // Identifiants uniques par exécution : la suite peut tourner plusieurs fois sur la même base
 // sans collision sur les feuilles (ni faux échec, ni blocage en sortie).
 const RUN = Date.now().toString(36);
-const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_E = `E${RUN}`, SHEET_F = `F${RUN}`, SHEET_G = `G${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
+const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_E = `E${RUN}`, SHEET_F = `F${RUN}`, SHEET_G = `G${RUN}`, SHEET_H = `H${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
 
 // --- DOCX minimal (ZIP stocké, construit à la main : pas de dépendance zip) ---
 const CRC_TABLE = (() => {
@@ -91,7 +91,7 @@ async function makeSheet(B, sheet, studentName) {
     const r = await fetch(B + u, { headers: { authorization: `Bearer ${tok}` } });
     return { status: r.status, bytes: Buffer.from(await r.arrayBuffer()) };
   };
-  return { j, getBytes, student, teacher };
+  return { j, getBytes, student, teacher, userId: user };
 }
 
 
@@ -106,6 +106,36 @@ test("santé : HEAD /api/health répond 200 sans corps (ping léger du télécha
     const get = await fetch(B + "/health");
     assert.equal(get.status, 200);
     assert.deepEqual(await get.json(), { ok: true });
+  } finally { srv.close(); }
+});
+
+test("changement de mot de passe : ancien mot de passe vérifié, nouveau token renvoyé (v1.1.0)", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  try {
+    const { j, student, teacher, userId } = await makeSheet(B, SHEET_H, "Noa Test");
+    // Mauvais mot de passe actuel → 401 wrong_password ; l'ancien mot de passe marche toujours.
+    const bad = await j("POST", "/me/password", { currentPassword: "mauvaismot", newPassword: "nouveaumdp2" }, student);
+    assert.equal(bad.status, 401);
+    assert.equal(bad.body.code, "wrong_password");
+    assert.equal((await j("GET", "/me", undefined, student)).status, 200);
+    // Nouveau mot de passe trop court → 400.
+    assert.equal((await j("POST", "/me/password", { currentPassword: "nouveaumdp1", newPassword: "court" }, student)).status, 400);
+    // Changement OK : nouveau token renvoyé, ancien token invalidé, nouveau mot de passe accepté.
+    const ok = await j("POST", "/me/password", { currentPassword: "nouveaumdp1", newPassword: "nouveaumdp2" }, student);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.ok, true);
+    assert.equal(typeof ok.body.token, "string");
+    assert.ok(ok.body.token.length > 0);
+    assert.equal((await j("GET", "/me", undefined, student)).status, 401, "l'ancien token est invalidé");
+    assert.equal((await j("GET", "/me", undefined, ok.body.token)).status, 200, "le nouveau token marche");
+    assert.equal((await j("POST", "/login", { sheet: SHEET_H, user: userId, secret: "nouveaumdp2" })).status, 200);
+    assert.equal((await j("POST", "/login", { sheet: SHEET_H, user: userId, secret: "nouveaumdp1" })).status, 401, "l'ancien mot de passe ne marche plus");
+    // Enseignant : même parcours.
+    const okProf = await j("POST", "/me/password", { currentPassword: "12345678", newPassword: "nouveaumdpprof" }, teacher);
+    assert.equal(okProf.status, 200);
+    assert.equal((await j("GET", "/me", undefined, teacher)).status, 401, "l'ancien token enseignant est invalidé");
+    assert.equal((await j("GET", "/me", undefined, okProf.body.token)).status, 200);
+    assert.equal((await j("POST", "/login", { sheet: SHEET_H, user: "prof", secret: "nouveaumdpprof" })).status, 200);
   } finally { srv.close(); }
 });
 

@@ -295,3 +295,23 @@ button{border-radius:10px;font-weight:600}
 @media(max-width:1080px){.file-list-columns,.file-row-wrap{grid-template-columns:minmax(0,1fr) 198px}.file-list-columns>div:first-child,.file-row{grid-template-columns:minmax(0,1fr) 75px 118px 16px;gap:9px}.file-row-actions{gap:5px;padding-right:8px}.file-row-actions .send-correction{padding:7px 9px}.workspace{grid-template-columns:230px minmax(0,1fr)}}
 @media(max-width:900px){.app>header.app-titlebar{min-height:60px;padding:8px 14px;gap:9px}.app-titlebar nav{overflow-x:auto}.app-titlebar nav button{padding:7px 9px;font-size:11px}.workspace{display:block;min-height:calc(100% - 4px)}.workspace-main{padding:24px clamp(16px,3vw,30px)}.workspace-heading{align-items:flex-start;flex-direction:column}.workspace-actions{justify-content:flex-start}.file-list-columns,.file-row-wrap{grid-template-columns:minmax(0,1fr) 188px}.file-list-columns>div:first-child,.file-row{grid-template-columns:minmax(0,1fr) 70px 16px;gap:8px}.file-list-columns>div:first-child span:nth-child(2),.file-list-columns>div:first-child span:nth-child(3),.file-row>span:nth-child(2),.file-row>span:nth-child(3){display:none}.file-row-actions{padding-right:8px}.app>main{padding:12px}}
 @media(max-width:620px){.app>header.app-titlebar{flex-wrap:wrap;min-height:74px;padding:8px 10px}.app-titlebar .brand{font-size:15px}.app-titlebar nav{order:3;flex:1 0 100%;max-width:100%}.app-titlebar>.grow{display:none}.app-titlebar>.muted{margin-left:auto;font-size:10px}.app-titlebar>button{min-height:32px;padding:5px 8px;font-size:10px}.app>main{padding:9px}.workspace{min-height:100%;border-radius:15px}.workspace-main{padding:19px 13px}.workspace-heading h1{font-size:29px}.workspace-actions{width:100%;display:grid;grid-template-columns:1fr 1fr}.workspace-actions button{min-height:39px;padding:7px;font-size:11px}.workspace-actions button.primary{grid-column:1/-1}.workspace-location{align-items:stretch;flex-direction:column}.search-box{width:100%}.file-list-columns,.file-row-wrap{grid-template-columns:minmax(0,1fr) auto}.file-list-columns{grid-template-columns:minmax(0,1fr) 136px;padding:0 7px}.file-list-columns>div:first-child{grid-template-columns:minmax(0,1fr) 16px;padding:0 7px}.file-list-columns>span:last-child{padding-right:3px}.file-row{grid-template-columns:minmax(0,1fr) 16px;gap:6px;padding:9px 7px}.file-name{gap:8px}.file-icon{width:34px;height:34px}.file-row-actions{gap:3px;padding:5px}.file-row-actions .send-correction{width:34px;min-width:34px;height:34px;justify-content:center;padding:5px}.file-row-actions .send-correction span{display:none}.file-action-popover{right:0}.login{margin:28px auto;padding:23px 19px;border-radius:18px}.login-server-state{align-items:flex-start;flex-wrap:wrap}.login-server-state>button{margin-left:27px}}
+
+/* Splashscreen (v1.1.0) : vidéo de démarrage en plein écran. Le fond reprend
+ * celui de la vidéo (bleu très sombre) pour qu'il n'y ait pas de flash clair
+ * avant le démarrage de la lecture. Aucun texte ajouté : la vidéo seule fait
+ * office de splashscreen. */
+.splash{position:fixed;inset:0;background:#10141c;display:grid;place-items:center;cursor:pointer;z-index:50}
+.splash-video{width:100%;height:100%;object-fit:cover;display:block}
+.splash-skip{position:absolute;right:18px;bottom:18px;padding:8px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(16,20,28,.55);color:#edf2f8;font-size:13px;cursor:pointer}
+.splash-skip:hover{background:rgba(16,20,28,.85)}
+
+/* Paramètres (v1.1.0) : mêmes sections encadrées que l'administration. */
+.settings{max-width:1100px;margin:0 auto}
+.settings section{border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:16px}
+.settings h3{margin-top:0}
+.settings form label{display:block;margin-bottom:10px}
+.settings form label input{display:block;width:100%;max-width:420px;margin-top:4px}
+.settings .ok-msg{display:flex;align-items:center;gap:7px;color:var(--grn)}
+.settings .err{display:flex;align-items:center;gap:7px}
+.settings .changelog{white-space:pre-wrap;font:inherit;margin:0}
+.settings .changelog h2,.settings .changelog h3{margin:12px 0 4px}

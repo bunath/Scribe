@@ -2,13 +2,14 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { isTauri } from "@tauri-apps/api/core";
 import { A, hasToken, logout, rememberSheetName, type Loc, type Me } from "./api";
 import TransferCenter from "./TransferCenter";
+import SplashScreen from "./SplashScreen";
 import { checkForUpdate } from "./update";
 import { getTransferSnapshot, markTransferOffline, shouldAutoResumeAfterServerReturn, useTransferSnapshot } from "./transfer-store";
 import { downloadManager } from "./download-manager";
 import { isWordDocument } from "./util";
 import { useConfirm } from "./confirm-dialog";
 
-type Tab = "me" | "shared" | "incoming" | "corrections" | "admin" | "downloads";
+type Tab = "me" | "shared" | "incoming" | "corrections" | "admin" | "downloads" | "settings";
 type ServerStatus = "checking" | "online" | "offline";
 export type Open = { loc: Loc; name: string; canWrite: boolean; ownerName?: string };
 
@@ -29,6 +30,7 @@ const Corrections = lazy(() => import("./Corrections"));
 const Files = lazy(() => import("./Files"));
 const Login = lazy(() => import("./Login"));
 const SharedWithMe = lazy(() => import("./SharedWithMe"));
+const Settings = lazy(() => import("./Settings"));
 const Viewer = lazy(() => import("./Viewer"));
 // Écrans secondaires (issue #2) : chargés à la demande uniquement, comme les
 // autres écrans. Seul TransferCenter reste synchrone.
@@ -40,6 +42,11 @@ export default function App() {
   const [me, setMe] = useState<Me | null>(null);
   const [, setChecking] = useState(hasToken());
   const [booted, setBooted] = useState(false);
+  // Splashscreen (v1.1.0) : la vidéo de démarrage joue avant l'app, sans
+  // jamais bloquer le démarrage (voir SplashScreen). La vérification du
+  // serveur et la restauration de session tournent en parallèle, pendant
+  // la vidéo : aucun temps perdu.
+  const [splashDone, setSplashDone] = useState(false);
   const [serverStatus, setServerStatus] = useState<ServerStatus>("checking");
   const [serverError, setServerError] = useState("");
   const [tab, setTab] = useState<Tab>("me");
@@ -199,6 +206,7 @@ export default function App() {
     return () => { active = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("online", onOnline); };
   }, [booted, me]);
 
+  if (!splashDone) return <SplashScreen onDone={() => setSplashDone(true)} />;
   if (!booted) return <div className="center">Chargement de Scribe…</div>;
   if (!me) return <Suspense fallback={<div className="center">Chargement de Scribe…</div>}><Login onDone={load} serverStatus={serverStatus} serverError={serverError} onRetry={retryServer} /></Suspense>;
   // Bug d'interface après reprise réseau (déc. 2026) : l'écran hors ligne
@@ -212,8 +220,8 @@ export default function App() {
   if (serverStatus === "offline" && !downloadManager.hasActiveDownload()) return <div className="app"><Suspense fallback={<div className="center">Chargement de Scribe…</div>}><ServerOfflineScreen error={serverError} onRetry={retryServer} /></Suspense></div>;
 
   const tabs: [Tab, string][] = me.role === "admin"
-    ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"]]
-    : [["me", "Mes dossiers"], ["incoming", "Partagés avec moi"], ["shared", "Tronc commun"]];
+    ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"], ["settings", "Paramètres"]]
+    : [["me", "Mes dossiers"], ["incoming", "Partagés avec moi"], ["shared", "Tronc commun"], ["settings", "Paramètres"]];
   if (transfer) tabs.push(["downloads", "Téléchargements"]);
   const go = (t: Tab) => { setTab(t); setOpen(null); setResumeTarget(null); };
   const openDownloads = () => { setTab("downloads"); setOpen(null); setResumeTarget(null); };
@@ -243,6 +251,7 @@ export default function App() {
           : tab === "incoming" ? <SharedWithMe onOpen={openFile} />
           : tab === "corrections" ? <Corrections onOpen={openFile} />
           : tab === "downloads" ? <TransferDetails onBack={() => go(me.role === "admin" ? "corrections" : "me")} onResume={resumeTransfer} />
+          : tab === "settings" ? <Settings />
           : <Admin />}
         </Suspense>
       </main>

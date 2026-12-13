@@ -32,6 +32,7 @@ export function describeHttpError(status: number, code?: string): string {
       return "La demande n'a pas pu être comprise par le serveur. Réessaie, ou signale le problème.";
     case 401:
       if (code === "invalid_credentials") return "Identifiants incorrects. Vérifie la feuille, l'identifiant et le code.";
+      if (code === "wrong_password") return "Le mot de passe actuel est incorrect.";
       if (code === "media_ticket_expired") return "Le lien a expiré. Relance le téléchargement.";
       return "Ta session a expiré. Reconnecte-toi pour continuer.";
     case 403:

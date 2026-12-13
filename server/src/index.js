@@ -316,6 +316,25 @@ app.post("/api/password", auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// Changer son mot de passe (v1.1.0, onglet Paramètres) : comme /api/password
+// mais avec vérification de l'ancien mot de passe. Le bump d'authVersion
+// invalide le token courant (le JWT porte v=authVersion) : la route renvoie
+// donc un NOUVEAU token, que le front stocke aussitôt, sinon la session
+// serait coupée juste après le changement.
+app.post("/api/me/password", auth, wrap(async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (String(newPassword || "").length < 8 || String(newPassword || "").length > 256) throw fail(400, "Mot de passe : 8 caractères minimum");
+  const { sheet, id, role, meta } = req.me;
+  const user = role === "admin" ? meta.admin : meta.users[id];
+  if (!user || !user.hash || !(await bcrypt.compare(String(currentPassword || ""), user.hash))) throw fail(401, "Mot de passe actuel incorrect", "wrong_password");
+  const hash = await bcrypt.hash(newPassword, 10);
+  if (role === "admin") { meta.admin.hash = hash; meta.admin.authVersion = Number(meta.admin.authVersion || 0) + 1; }
+  else { const u = meta.users[id]; u.hash = hash; u.codeHash = null; u.mustReset = false; u.authVersion = Number(u.authVersion || 0) + 1; }
+  await saveMeta(sheet, meta);
+  const updated = role === "admin" ? meta.admin : meta.users[id];
+  res.json({ ok: true, token: token(sheet, id, role, updated) });
+}));
+
 app.get("/api/me", auth, (req, res) => {
   const { sheet, id, role, name, meta } = req.me;
   res.json({ sheet, id, role, name, sheetName: meta.name, mustReset: role === "user" && meta.users[id].mustReset });

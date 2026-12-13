@@ -57,7 +57,11 @@ const JWT_SECRET =
 const slug = (s) =>
   String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim()
     .replace(/[^a-z0-9]+/g, ".").replace(/^\.+|\.+$/g, "") || "x";
-const fail = (status, error) => Object.assign(new Error(error), { status });
+// Erreur HTTP : `code` stable (déc. 2026) pour que le front décide sur le
+// statut et le code, jamais sur le texte du message — le message reste
+// français et lisible, mais il peut être reformulé sans rien casser.
+// Sans code explicite, le handler d'erreurs dérive `http_<statut>`.
+const fail = (status, error, code) => Object.assign(new Error(error), { status, ...(code ? { code } : {}) });
 const sheetDir = (sheet) => path.join(ROOT, slug(sheet));
 const pool = mysql.createPool({
   host: process.env.DB_HOST || "127.0.0.1",
@@ -154,12 +158,12 @@ function auth(req, _res, next) {
   const t = h && h.startsWith("Bearer ") ? h.slice(7) : null;
   let p;
   try { p = jwt.verify(String(t), JWT_SECRET); }
-  catch { return next(fail(401, "Non connecté")); }
+  catch { return next(fail(401, "Non connecté", "unauthorized")); }
   loadMeta(p.sheet).then((meta) => {
-    if (!meta) throw fail(401, "Non connecté");
+    if (!meta) throw fail(401, "Non connecté", "unauthorized");
     const user = p.role === "admin" ? meta.admin : meta.users[p.id];
-    if (!user || Number(p.v || 0) !== Number(user.authVersion || 0)) throw fail(401, "Non connecté");
-    if (p.role === "user" && user.mustReset && req.path !== "/api/password") throw fail(403, "Choisis d'abord un nouveau mot de passe");
+    if (!user || Number(p.v || 0) !== Number(user.authVersion || 0)) throw fail(401, "Non connecté", "unauthorized");
+    if (p.role === "user" && user.mustReset && req.path !== "/api/password") throw fail(403, "Choisis d'abord un nouveau mot de passe", "must_reset_password");
     req.me = { sheet: p.sheet, id: p.id, role: p.role, name: user.name || "Enseignant", meta };
     next();
   }).catch(next);
@@ -170,13 +174,13 @@ const mediaTickets = new Map();
 function mediaAuth(req, _res, next) {
   const ticket = mediaTickets.get(String(req.query.ticket || ""));
   if (!req.query.ticket) return auth(req, _res, next);
-  if (!ticket || ticket.expires < Date.now()) { mediaTickets.delete(String(req.query.ticket)); return next(fail(401, "Lien média expiré")); }
+  if (!ticket || ticket.expires < Date.now()) { mediaTickets.delete(String(req.query.ticket)); return next(fail(401, "Lien média expiré", "media_ticket_expired")); }
   const requested = { share: req.query.share || "", scope: req.query.scope || "", path: req.query.path || "", asset: req.query.asset || "" };
   if (JSON.stringify(requested) !== JSON.stringify(ticket.loc)) return next(fail(403, "Lien média invalide"));
   loadMeta(ticket.sheet).then((meta) => {
     const user = ticket.role === "admin" ? meta?.admin : meta?.users[ticket.id];
     if (!user || Number(user.authVersion || 0) !== ticket.authVersion || (ticket.role === "user" && user.mustReset)) {
-      mediaTickets.delete(String(req.query.ticket)); throw fail(401, "Lien média expiré");
+      mediaTickets.delete(String(req.query.ticket)); throw fail(401, "Lien média expiré", "media_ticket_expired");
     }
     req.me = { sheet: ticket.sheet, id: ticket.id, role: ticket.role, name: user.name || "Enseignant", meta };
     next();
@@ -287,7 +291,7 @@ app.post("/api/login", wrap(async (req, res) => {
   if (!sheet || !user || !secret) throw fail(400, "Champs manquants");
   throttle(`${req.ip}|${slug(sheet)}|${slug(user)}`);
   const meta = await loadMeta(sheet);
-  const bad = fail(401, "Identifiants incorrects");
+  const bad = fail(401, "Identifiants incorrects", "invalid_credentials");
   if (!meta) throw bad;
   if (slug(user) === meta.admin.user && (await bcrypt.compare(String(secret), meta.admin.hash)))
     return res.json({ token: token(sheet, "_admin", "admin", meta.admin), mustReset: false, role: "admin" });
@@ -541,7 +545,7 @@ app.get("/api/size", auth, wrap(async (req, res) => {
   const t = target(req);
   let stat;
   try { stat = await fs.promises.stat(t.abs); }
-  catch (error) { if (error.code === "ENOENT") throw fail(404, "Dossier introuvable"); throw error; }
+  catch (error) { if (error.code === "ENOENT") throw fail(404, "Dossier introuvable", "folder_not_found"); throw error; }
   if (!stat.isDirectory()) return res.json({ size: stat.size, files: 1 });
   const cached = folderSizeCache.get(t.abs);
   if (cached && cached.until > Date.now()) return res.json(cached.value);
@@ -1049,11 +1053,15 @@ app.head("/api/health", wrap(async (_q, r) => { await pool.query("SELECT 1 FROM 
 
 // Route API inconnue (ex. serveur plus ancien que le front) : erreur JSON explicite
 // au lieu de la page HTML 404 d'Express, que le front ne peut qu'afficher comme « Erreur 404 ».
-app.use("/api", (_req, res) => res.status(404).json({ error: "Route inconnue : mets à jour le serveur Scribe puis redémarre-le" }));
+app.use("/api", (_req, res) => res.status(404).json({ error: "Route inconnue : mets à jour le serveur Scribe puis redémarre-le", code: "unknown_route" }));
 
 app.use((err, _req, res, _next) => {
   if (!err.status) console.error(err);
-  res.status(err.status || 500).json({ error: err.status ? err.message : "Erreur serveur", ...(err.details ? { details: err.details } : {}) });
+  // `code` stable ajouté à chaque erreur JSON (déc. 2026) : le front décide
+  // sur `status` + `code`, jamais sur le texte de `error`. Format inchangé
+  // par ailleurs (`error`, `details`) pour ne pas casser le front.
+  const code = err.code || (err.status ? `http_${err.status}` : "internal_error");
+  res.status(err.status || 500).json({ error: err.status ? err.message : "Erreur serveur", code, ...(err.details ? { details: err.details } : {}) });
 });
 export { app, pool };
 async function start() {

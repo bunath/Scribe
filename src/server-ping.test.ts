@@ -61,8 +61,14 @@ test("pingServerHealth : faux sur erreur réseau, sur 500 et sur timeout (sans t
 test("isServerUnreachableError : ne retient que les erreurs « pas de réponse du serveur »", () => {
   assert.equal(isServerUnreachableError(new TypeError("Failed to fetch")), true);
   assert.equal(isServerUnreachableError(new TypeError("NetworkError when attempting to fetch resource.")), true);
-  assert.equal(isServerUnreachableError(new Error("Le serveur ne répond plus pendant le téléchargement.")), true);
-  assert.equal(isServerUnreachableError(new Error("Le serveur ne répond pas pendant le téléchargement.")), true);
+  // Flag posé par l'émetteur (délai d'inactivité réseau) : c'est lui qui
+  // décide, pas le texte du message.
+  assert.equal(isServerUnreachableError(Object.assign(new Error("Le serveur ne répond plus pendant le téléchargement."), { serverUnreachable: true })), true);
+  assert.equal(isServerUnreachableError(Object.assign(new Error("Le serveur ne répond pas pendant le téléchargement."), { serverUnreachable: true })), true);
+  // Le même texte sans flag ne vaut plus « injoignable » : reformuler le
+  // message ne doit plus changer le comportement.
+  assert.equal(isServerUnreachableError(new Error("Le serveur ne répond plus pendant le téléchargement.")), false);
+  assert.equal(isServerUnreachableError(new Error("Le serveur ne répond pas pendant le téléchargement.")), false);
   // Une réponse du serveur (même en erreur) ou un problème de contenu ne
   // veut pas dire que le serveur est injoignable : on garde l'ancien
   // comportement (réessais du morceau, puis échec).

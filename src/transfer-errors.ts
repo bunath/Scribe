@@ -14,8 +14,75 @@
 export type SkippedFile = { path: string; reason: string };
 export type CollectedFiles = { files: File[]; skipped: SkippedFile[] };
 
-export const isAbortError = (error: unknown) =>
-  (error as { name?: string } | null)?.name === "AbortError";
+/**
+ * Erreurs réseau HTTP, traduites en français simple (déc. 2026).
+ *
+ * Constat : les écrans affichaient le message brut du serveur (« Erreur
+ * 404 », « Erreur 500 », « HTTP 500 ») et le front décidait sur le texte
+ * exact des messages serveur (fragile : reformuler cassait la détection).
+ * Désormais, le message affiché vient d'ici, à partir du statut HTTP et du
+ * `code` stable renvoyé par le serveur (server/src/index.js) — jamais du
+ * texte serveur. Les cas particuliers gardent leur propre message côté
+ * serveur (409 : verrou, copie figée, soumission en attente — voir api.ts),
+ * mais aucune décision ne se fait plus sur ce texte.
+ */
+export function describeHttpError(status: number, code?: string): string {
+  switch (status) {
+    case 400:
+      return "La demande n'a pas pu être comprise par le serveur. Réessaie, ou signale le problème.";
+    case 401:
+      if (code === "invalid_credentials") return "Identifiants incorrects. Vérifie la feuille, l'identifiant et le code.";
+      if (code === "media_ticket_expired") return "Le lien a expiré. Relance le téléchargement.";
+      return "Ta session a expiré. Reconnecte-toi pour continuer.";
+    case 403:
+      if (code === "must_reset_password") return "Choisis d'abord un nouveau mot de passe.";
+      return "Tu n'as pas le droit de faire ça.";
+    case 404:
+      if (code === "folder_not_found") return "Dossier introuvable : il a peut-être été supprimé.";
+      return "Introuvable — le fichier a peut-être été supprimé.";
+    case 408:
+      return "Le serveur met trop de temps à répondre. Réessaie.";
+    case 409:
+      return "Le fichier a changé entre-temps. Recharge-le, puis réessaie.";
+    case 413:
+      return "Le fichier est trop gros pour le serveur.";
+    case 429:
+      return "Trop de tentatives. Attends quelques minutes, puis réessaie.";
+    case 500:
+      return "Le serveur a eu un problème, réessaie.";
+    case 502:
+    case 503:
+      return "Le serveur est momentanément indisponible. Réessaie dans quelques instants.";
+    case 504:
+      return "Le serveur met trop de temps à répondre. Réessaie.";
+    default:
+      return `Le serveur a répondu une erreur (HTTP ${status}). Réessaie.`;
+  }
+}
+
+/**
+ * Erreur HTTP construite à partir d'une réponse serveur : message français
+ * centralisé (describeHttpError), statut et `code` stable attachés pour
+ * que l'appelant décide sur `status` / `code` / `details`, jamais sur le
+ * texte. Exception (409) : le serveur envoie déjà une explication française
+ * précise (verrou, copie figée, soumission en attente) — on la garde pour
+ * l'affichage ; `details.code` ("locked" / "conflict") reste le critère
+ * de décision (voir WordCanvasEditor).
+ */
+export function httpError(
+  status: number,
+  payload: { error?: string; code?: string; details?: unknown } | null,
+): Error {
+  const code = payload?.code;
+  const serverMessage = payload?.error;
+  const message = status === 409 && serverMessage ? serverMessage : describeHttpError(status, code);
+  return Object.assign(new Error(message), {
+    scribeHttpError: true,
+    status,
+    ...(code ? { code } : {}),
+    ...(payload?.details !== undefined ? { details: payload.details } : {}),
+  });
+}
 
 /** Message français expliquant pourquoi `path` n'a pas pu être lu, et quoi faire. */
 export function describeFileAccessError(error: unknown, path: string): string {

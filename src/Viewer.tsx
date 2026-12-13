@@ -144,7 +144,10 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
             // Échec réseau ou serveur : on garde le fichier partiel et sa
             // reprise, sauf si le fichier n'existe plus côté serveur.
             try { await sink.close(); } catch { /* flux déjà fermé */ }
-            const gone = /404|Introuvable/i.test((err as Error).message);
+            // Le fichier n'existe plus côté serveur : on jette la reprise.
+            // Décision sur le statut HTTP, pas sur le texte (le message ne
+            // reste qu'en repli pour les erreurs sans statut).
+            const gone = (err as { status?: number }).status === 404 || /404|Introuvable/i.test((err as Error).message);
             if (gone) {
               await ignoreStoreError(downloadStore.current.remove(pendingId));
               setPendingDownload(null);
@@ -186,7 +189,8 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
       if ((err as Error).name === "AbortError" && !started) return;
       if ((err as Error).name === "AbortError") { setDownloadNotice("Téléchargement annulé."); return; }
       // Reprise impossible : le fichier partiel a été déplacé ou supprimé.
-      if (/introuvable|NotFound|n'existe plus/i.test((err as Error).message) && resumeFrom) {
+      // Décision sur le statut HTTP d'abord, texte en repli seulement.
+      if (((err as { status?: number }).status === 404 || /introuvable|NotFound|n'existe plus/i.test((err as Error).message)) && resumeFrom) {
         await ignoreStoreError(downloadStore.current.remove(pendingDownloadId(open.loc, open.name)));
         setPendingDownload(null);
       }

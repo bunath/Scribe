@@ -1,4 +1,4 @@
-import { abortError } from "./transfer-timeout";
+import { abortError, sleepAbortable } from "./transfer-timeout";
 
 /**
  * Ping léger du serveur pendant une coupure réseau (déc. 2026).
@@ -90,13 +90,19 @@ export async function pingServerHealth(options: PingServerHealthOptions): Promis
  * à « le contenu est invalide » ? Seules les premières entrent dans
  * l'attente par ping : les autres gardent l'ancien comportement (réessais
  * du morceau, puis échec avec un message clair).
+ *
+ * Décision sur le flag `serverUnreachable` (déc. 2026), posé par l'émetteur
+ * quand le serveur reste muet (délai d'inactivité réseau), ou sur le type
+ * natif TypeError (fetch qui n'atteint pas le serveur) — jamais sur le
+ * texte du message (l'ancienne regex sur « ne répond plus/pas… » cassait
+ * dès qu'on reformulait le message).
  */
 export function isServerUnreachableError(error: unknown): boolean {
   if ((error as { name?: string } | null)?.name === "AbortError") return false;
   if ((error as { nonRetryable?: boolean } | null)?.nonRetryable) return false;
+  if ((error as { serverUnreachable?: boolean } | null)?.serverUnreachable === true) return true;
   if (error instanceof TypeError) return true;
-  const message = (error as Error | null)?.message ?? "";
-  return /ne répond (plus|pas) pendant le téléchargement/i.test(message);
+  return false;
 }
 
 export type WaitForServerBackOptions = {
@@ -112,18 +118,7 @@ export type WaitForServerBackOptions = {
   signal?: AbortSignal;
 };
 
-/** Attente bornée, interruptible par l'annulation. */
-function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortError("Téléchargement interrompu"));
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    const onAbort = () => { clearTimeout(timer); reject(abortError("Téléchargement interrompu")); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/**
- * Attend le retour du serveur en le pinguant régulièrement : un ping
+/** Attend le retour du serveur en le pinguant régulièrement : un ping
  * immédiat à l'entrée, puis un ping toutes les `intervalMs` (60 s) tant
  * que le serveur ne répond pas. Entre deux pings, `onCountdown` est
  * appelée chaque seconde avec le nombre de secondes restantes — c'est

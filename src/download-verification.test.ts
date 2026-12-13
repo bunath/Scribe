@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-const { verifyDownloadSize, formatVerification } = await import("./download-verification");
+const { verifyDownloadSize } = await import("./download-verification");
 
 test("taille exacte : vérification OK, 0 octet manquant", () => {
   const v = verifyDownloadSize(10_000_000, 10_000_000);
@@ -46,7 +46,8 @@ test("fichier vide attendu et reçu : OK", () => {
   assert.equal(v.missingBytes, 0);
 });
 
-test("formatVerification : message lisible avec tailles en Go / Mo", () => {
-  assert.match(formatVerification(verifyDownloadSize(110 * 1024 ** 3, 110 * 1024 ** 3)), /110/);
-  assert.match(formatVerification(verifyDownloadSize(110 * 1024 ** 3, 100 * 1024 ** 3)), /manque/i);
+test("110 Go s'affiche en Go, pas en Mo (formateur unique, binaire)", () => {
+  assert.match(verifyDownloadSize(110 * 1024 ** 3, 110 * 1024 ** 3).message, /110\.00 Go/);
+  assert.match(verifyDownloadSize(110 * 1024 ** 3, 100 * 1024 ** 3).message, /manque/i);
+  assert.doesNotMatch(verifyDownloadSize(110 * 1024 ** 3, 110 * 1024 ** 3).message, /110000/);
 });

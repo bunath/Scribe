@@ -1,4 +1,5 @@
-import { abortError, readBodyStreaming, throwIfAborted, withTimeout } from "./transfer-timeout";
+import { abortError, readBodyStreaming, retryDelay, throwIfAborted, withTimeout } from "./transfer-timeout";
+import { describeHttpError } from "./transfer-errors";
 import {
   SERVER_PING_COUNTDOWN_MS,
   SERVER_PING_INTERVAL_MS,
@@ -163,16 +164,6 @@ export async function defaultWaitForOnline(signal?: AbortSignal | null): Promise
   });
 }
 
-/** Attente bornée entre deux tentatives, interruptible par l'annulation. */
-export function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortError("Téléchargement interrompu"));
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    const onAbort = () => { clearTimeout(timer); reject(abortError("Téléchargement interrompu")); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 /**
  * Puits en mémoire (repli quand l'écriture directe sur disque n'est pas
  * disponible) : accumule les pièces, comme l'ancien downloadResumable.
@@ -333,7 +324,8 @@ export async function downloadStreamed(
       if (signal?.aborted || controller.signal.aborted) {
         // Distinguer l'annulation volontaire du délai dépassé.
         if (signal?.aborted) throw abortError("Téléchargement interrompu");
-        throw new Error("Le serveur ne répond plus pendant le téléchargement.");
+        // Délai dépassé = serveur muet : flag lu par isServerUnreachableError.
+        throw Object.assign(new Error("Le serveur ne répond plus pendant le téléchargement."), { serverUnreachable: true });
       }
       throw e;
     } finally {
@@ -342,7 +334,6 @@ export async function downloadStreamed(
     }
   };
 
-  const retryDelay = (attempt: number) => sleepAbortable(Math.min(5000, attempt * 800), signal);
   const waitForOnline = options.waitForOnline ?? defaultWaitForOnline;
   /** Hors ligne : on attend le retour du réseau, sans brûler de tentative. */
   const waitIfOffline = async () => { if (isOffline()) await waitForOnline(signal); };
@@ -399,6 +390,9 @@ export async function downloadStreamed(
       // HEAD sans réponse ou annulé : l'annulation se propage, sinon la taille
       // reste inconnue et on tente quand même le téléchargement simple.
       if ((e as Error).name === "AbortError") throw e;
+      // Délai du HEAD = serveur muet : on le marque injoignable pour que
+      // isServerUnreachableError décide sur le flag, pas sur le texte.
+      if ((e as Error).name === "TransferTimeoutError") Object.assign(e as object, { serverUnreachable: true });
       // Coupure serveur avant même le premier octet : on attend le retour
       // du serveur par ping, puis on refait le HEAD — le téléchargement
       // n'a pas commencé, rien n'est perdu ni brûlé.
@@ -406,7 +400,7 @@ export async function downloadStreamed(
         await waitForServer();
         continue;
       }
-      if (e instanceof Error && /ne répond pas/.test(e.message)) throw e;
+      if ((e as Error).name === "TransferTimeoutError") throw e;
       break;
     }
   }
@@ -433,7 +427,7 @@ export async function downloadStreamed(
           await refresh();
           throw new Error("Lien média expiré, nouveau ticket obtenu, reprise du téléchargement.");
         }
-        if (!res.ok) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
+        if (!res.ok) throw Object.assign(new Error(describeHttpError(res.status)), { status: res.status, scribeHttpError: true });
         bytesDone = startOffset;
         await readBodyStreaming(res, async (piece) => {
           await sink.write(piece);
@@ -456,7 +450,7 @@ export async function downloadStreamed(
         }
         if (isNonRetryable(e) || ++attempt >= maxAttempts) throw e;
         try { await sink.seek(startOffset); } catch { /* le puits ne permet pas de revenir en arrière */ }
-        await retryDelay(attempt);
+        await retryDelay(attempt, signal);
       }
     }
   }
@@ -497,7 +491,7 @@ export async function downloadStreamed(
           throw nonRetryable("Le serveur ne reprend pas le téléchargement à ce morceau (Range ignoré). Réessaie depuis le début.");
         }
         if (res.status === 416) throw nonRetryable("Le serveur ne peut pas reprendre ce téléchargement. Réessaie depuis le début.");
-        if (!res.ok || res.status !== 206) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
+        if (!res.ok || res.status !== 206) throw Object.assign(new Error(describeHttpError(res.status)), { status: res.status, scribeHttpError: true });
         const received = await readBodyStreaming(res, async (piece) => {
           await sink.write(piece);
           bytesDone += piece.byteLength;
@@ -531,7 +525,7 @@ export async function downloadStreamed(
         // dans le puits pour ne pas dupliquer les octets déjà écrits.
         try { await sink.seek(chunkStart); } catch { /* le puits ne permet pas de revenir en arrière */ }
         bytesDone = chunkStart;
-        await retryDelay(attempt);
+        await retryDelay(attempt, signal);
       }
     }
   }

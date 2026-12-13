@@ -1,4 +1,5 @@
-import { withTimeout } from "./transfer-timeout";
+import { fetchWithTimeout, retryDelay, withTimeout } from "./transfer-timeout";
+import { describeHttpError, httpError } from "./transfer-errors";
 import { createMemorySink, downloadStreamed, type StreamedDownloadOptions } from "./file-download";
 
 // Client Scribe : l'adresse du serveur vient de la configuration de publication, jamais de l'écran de connexion.
@@ -20,7 +21,10 @@ export type ScribeErrorDetails = { code?: string; holder?: { userId: string; nam
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-/** Adresse de production de l'API Scribe : la même pour tout le monde, web comme Tauri. */
+/** Adresse de production de l'API Scribe : la même pour tout le monde, web comme Tauri.
+ *  Repli documenté uniquement : la source unique est public/config.js
+ *  (window.SCRIBE_CONFIG.api) ; cette constante ne sert que si la config
+ *  publique est absente (page servie sans config.js, tests). */
 const PRODUCTION_API = "https://nath.tailffd3b0.ts.net:10000/api";
 
 declare global { interface Window { SCRIBE_CONFIG?: { api: string } } }
@@ -59,58 +63,32 @@ const qs = (l: Loc, extra: Record<string, string> = {}) =>
   new URLSearchParams({ ...(l.share ? { share: l.share, ...(l.asset ? { asset: l.asset } : {}) } : { scope: l.scope || "me", path: l.path || "" }), ...extra }).toString();
 
 async function call<T>(method: string, url: string, body?: unknown, raw?: BodyInit, timeoutMs = 15_000): Promise<T> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(apiBase() + url, {
-      method,
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(raw instanceof Blob && raw.type ? { "Content-Type": raw.type } : {}),
-      },
-      body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
-      signal: controller.signal,
-    });
-    const ct = res.headers.get("content-type") || "";
-    const payload = ct.includes("json") ? await res.json() : await res.text();
-    if (!res.ok) {
-      const error = new Error((payload as { error?: string })?.error || `Erreur ${res.status}`);
-      Object.assign(error, { scribeHttpError: true, status: res.status, details: (payload as { details?: ScribeErrorDetails })?.details });
-      throw error;
-    }
-    return payload as T;
-  } catch (error) {
-    if ((error as Error).name === "AbortError") throw new Error(`Le serveur ne répond pas après ${Math.round(timeoutMs / 1000)} secondes.`);
-    if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
-    if (!(error instanceof TypeError)) throw error;
-    throw new Error("Serveur injoignable");
-  } finally { window.clearTimeout(timeout); }
+  const res = await fetchWithTimeout(apiBase() + url, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(raw instanceof Blob && raw.type ? { "Content-Type": raw.type } : {}),
+    },
+    body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
+  }, timeoutMs);
+  const ct = res.headers.get("content-type") || "";
+  const payload = ct.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw httpError(res.status, typeof payload === "object" && payload !== null ? payload as { error?: string; code?: string; details?: unknown } : null);
+  return payload as T;
 }
 
 async function callBytes(url: string, timeoutMs = 30_000): Promise<ArrayBuffer> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(apiBase() + url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      let message = `Erreur ${res.status}`;
-      try { message = JSON.parse(text).error || message; } catch { /* réponse non JSON */ }
-      const error = new Error(message);
-      Object.assign(error, { scribeHttpError: true, status: res.status });
-      throw error;
-    }
-    return await res.arrayBuffer();
-  } catch (error) {
-    if ((error as Error).name === "AbortError") throw new Error(`Le serveur ne répond pas après ${Math.round(timeoutMs / 1000)} secondes.`);
-    if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
-    if (error instanceof TypeError) throw new Error("Serveur injoignable");
-    throw error;
-  } finally { window.clearTimeout(timeout); }
+  const res = await fetchWithTimeout(apiBase() + url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  }, timeoutMs);
+  if (!res.ok) {
+    const text = await res.text();
+    let parsed: { error?: string; code?: string; details?: unknown } | null = null;
+    try { parsed = JSON.parse(text); } catch { /* réponse non JSON */ }
+    throw httpError(res.status, parsed);
+  }
+  return await res.arrayBuffer();
 }
 
 /** Délai sans réponse du serveur pendant un envoi (morceau ou écriture directe). */
@@ -136,9 +114,9 @@ function writeWithProgress(l: Loc, data: XMLHttpRequestBodyInit, onProgress: (pe
       if (settled) return;
       if (xhr.status >= 200 && xhr.status < 300) { settled = true; resolve(); }
       else {
-        let message = `Erreur ${xhr.status}`;
-        try { message = JSON.parse(xhr.responseText).error || message; } catch { /* réponse non JSON */ }
-        fail(new Error(message));
+        let parsed: { error?: string; code?: string; details?: unknown } | null = null;
+        try { parsed = JSON.parse(xhr.responseText); } catch { /* réponse non JSON */ }
+        fail(httpError(xhr.status, parsed));
       }
     };
     xhr.send(data);
@@ -167,9 +145,9 @@ function sendChunk(id: string, offset: number, chunk: Blob, fileSize: number, ch
       if (settled) return;
       if (xhr.status >= 200 && xhr.status < 300) { settled = true; resolve(); }
       else {
-        let message = "Erreur " + xhr.status;
-        try { message = JSON.parse(xhr.responseText).error || message; } catch { /* réponse non JSON */ }
-        fail(Object.assign(new Error(message), { status: xhr.status }));
+        let parsed: { error?: string; code?: string; details?: unknown } | null = null;
+        try { parsed = JSON.parse(xhr.responseText); } catch { /* réponse non JSON */ }
+        fail(httpError(xhr.status, parsed));
       }
     };
     if (signal?.aborted) { fail(new Error("Import interrompu")); return; }
@@ -213,7 +191,7 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
       const status = (e as Error & { status?: number }).status;
       if (status && status < 500 && status !== 408 && status !== 429) throw e;
       if (++failures > 6) throw e;
-      await new Promise((resolve) => window.setTimeout(resolve, Math.min(5000, failures * 800)));
+      await retryDelay(failures, signal);
       const current = await call<{ offset: number }>("GET", "/upload/" + encodeURIComponent(session.id));
       offset = current.offset; onProgress(Math.floor(offset / file.size * 100));
     }
@@ -307,13 +285,13 @@ export const A = {
     const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${apiBase()}/health`, { cache: "no-store", signal: controller.signal });
-      if (!response.ok) throw new Error(`Le serveur répond avec l’erreur HTTP ${response.status}.`);
+      if (!response.ok) throw Object.assign(new Error(describeHttpError(response.status)), { scribeHttpError: true });
       const result = await response.json() as { ok?: boolean };
-      if (result.ok !== true) throw new Error("Le serveur Scribe est indisponible.");
+      if (result.ok !== true) throw Object.assign(new Error("Le serveur Scribe est indisponible."), { scribeHttpError: true });
       return result;
     } catch (error) {
       if ((error as Error).name === "AbortError") throw new Error("Le serveur ne répond pas après 4 secondes.");
-      if (/^Le serveur répond|^Le serveur Scribe/.test((error as Error).message)) throw error;
+      if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
       throw new Error("Serveur injoignable. Vérifie la connexion puis réessaie.");
     } finally {
       window.clearTimeout(timeout);

@@ -1,3 +1,5 @@
+import { fmtSize } from "./util";
+
 /**
  * Vérification finale d'un téléchargement (déc. 2026).
  *
@@ -40,13 +42,6 @@ export type DownloadVerification = {
   message: string;
 };
 
-const fmt = (n: number): string => {
-  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} Go`;
-  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} Mo`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} Ko`;
-  return `${n} o`;
-};
-
 /** Compare la taille finale avec la taille attendue, octet par octet en taille. */
 export function verifyDownloadSize(expectedSize: number | null, actualSize: number | null): DownloadVerification {
   if (expectedSize === null || actualSize === null) {
@@ -59,22 +54,17 @@ export function verifyDownloadSize(expectedSize: number | null, actualSize: numb
   if (missingBytes === 0) {
     return {
       expectedSize, actualSize, verified: true, ok: true, missingBytes: 0,
-      message: `Taille vérifiée : ${fmt(actualSize)} reçus, exactement la taille attendue.`,
+      message: `Taille vérifiée : ${fmtSize(actualSize)} reçus, exactement la taille attendue.`,
     };
   }
   if (missingBytes > 0) {
     return {
       expectedSize, actualSize, verified: true, ok: false, missingBytes,
-      message: `Fichier incomplet : ${fmt(actualSize)} reçus sur ${fmt(expectedSize)} attendus — il manque ${fmt(missingBytes)} (${missingBytes} octets). Reprends le téléchargement pour récupérer les octets manquants, sans tout re-télécharger.`,
+      message: `Fichier incomplet : ${fmtSize(actualSize)} reçus sur ${fmtSize(expectedSize)} attendus — il manque ${fmtSize(missingBytes)} (${missingBytes} octets). Reprends le téléchargement pour récupérer les octets manquants, sans tout re-télécharger.`,
     };
   }
   return {
     expectedSize, actualSize, verified: true, ok: false, missingBytes,
-    message: `Fichier trop gros de ${fmt(-missingBytes)} (${-missingBytes} octets) : ${fmt(actualSize)} reçus pour ${fmt(expectedSize)} attendus. Le fichier a probablement été modifié sur le serveur pendant le téléchargement — re-télécharge-le depuis le début.`,
+    message: `Fichier trop gros de ${fmtSize(-missingBytes)} (${-missingBytes} octets) : ${fmtSize(actualSize)} reçus pour ${fmtSize(expectedSize)} attendus. Le fichier a probablement été modifié sur le serveur pendant le téléchargement — re-télécharge-le depuis le début.`,
   };
-}
-
-/** Message court pour l'accusé de réception / le bandeau d'erreur. */
-export function formatVerification(v: DownloadVerification): string {
-  return v.message;
 }

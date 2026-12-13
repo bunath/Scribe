@@ -10,6 +10,7 @@ import { beginTransfer, clearTransfer, getTransferSnapshot, isTransferFileComple
 import { filesFromSavedSource, forgetSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
 import { formatSkippedNotice } from "./transfer-errors";
 import { describeFolderSizeError } from "./folder-size-error";
+import { useConfirm } from "./confirm-dialog";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
@@ -38,6 +39,12 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const [createKind, setCreateKind] = useState<CreateKind>(null);
   const [createName, setCreateName] = useState("");
   const [progress, setProgress] = useState<ImportProgress | null>(null);
+  // Modale de confirmation in-app (remplace window.confirm, déc. 2026) et
+  // état d'envoi : tant que la modale est ouverte ou qu'un import tourne,
+  // les boutons d'import et de reprise sont désactivés, avec un loader —
+  // plus de double-clic pendant que la confirmation s'ouvre.
+  const { confirm, dialog, confirming } = useConfirm();
+  const [uploading, setUploading] = useState(false);
   const [folderSizes, setFolderSizes] = useState<Record<string, { size: number; files: number }>>({});
   const [folderSizeLoading, setFolderSizeLoading] = useState<Record<string, boolean>>({});
   // Bandeau d'information (pas une erreur de l'app locale) quand le serveur déployé
@@ -126,9 +133,14 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
     const selected = Array.from(files);
     if (!selected.length) return;
     if (uploadAbort.current) { setNotice("Un import est déjà en cours. Termine-le ou mets-le en pause avant d’en démarrer un autre."); return; }
+    // Garde anti-double-démarrage (déc. 2026) : après un remontage du
+    // composant, uploadAbort est un nouveau ref — seul l'instantané du
+    // store, partagé par toutes les instances, dit si un import tourne.
+    if (getTransferSnapshot()?.status === "active") { setNotice("Un import est déjà en cours. Termine-le ou mets-le en pause avant d’en démarrer un autre."); return; }
     const totalBytes = selected.reduce((total, file) => total + file.size, 0);
     const gib = 1024 ** 3;
-    if (totalBytes >= 10 * gib && !confirm(`Tu vas importer ${selected.length} fichier${selected.length > 1 ? "s" : ""} (${fmtSize(totalBytes)}). L’envoi se fera fichier par fichier, par morceaux de 8 Mo, avec reprise possible après une coupure. Continuer ?`)) return;
+    if (totalBytes >= 10 * gib && !await confirm({ title: "Importer ces fichiers ?", message: `Tu vas importer ${selected.length} fichier${selected.length > 1 ? "s" : ""} (${fmtSize(totalBytes)}). L’envoi se fera fichier par fichier, par morceaux de 8 Mo, avec reprise possible après une coupure. Continuer ?`, confirmLabel: "Importer" })) return;
+    setUploading(true);
     setErr(""); setNotice("");
     const mode = selected.some((file) => !!(file as File & { webkitRelativePath?: string }).webkitRelativePath) ? "folder" : "files";
     beginTransfer({ scope, dir, mode, total: selected.length, totalBytes, name: selected.length > 1 ? `${selected.length} fichiers` : selected[0].name, sourceId });
@@ -239,7 +251,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         setErr(message);
       }
     } finally {
-      uploadAbort.current = null; setTransferController(null);
+      uploadAbort.current = null; setTransferController(null); setUploading(false);
     }
   };
 
@@ -377,18 +389,18 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         const lines = [`Supprimer « ${entry.name} » ?`];
         if (teacher) lines.push("La soumission en correction sera aussi retirée : l’enseignant ne verra plus ce document.");
         if (collabNames.length) lines.push(`Le partage en collaboration avec ${collabNames.join(", ")} sera aussi retiré : ces personnes ne verront plus ce document.`);
-        if (!confirm(lines.join("\n\n"))) return;
+        if (!await confirm({ title: "Supprimer ce fichier ?", message: lines.join("\n\n"), confirmLabel: "Supprimer", danger: true })) return;
       } catch {
         // Si la vérification échoue, on demande la confirmation simple :
         // le serveur reste le garde-fou.
-        if (!confirm(`Supprimer « ${entry.name} » ?`)) return;
+        if (!await confirm({ title: "Supprimer ce fichier ?", message: `Supprimer « ${entry.name} » ?`, confirmLabel: "Supprimer", danger: true })) return;
       }
       let withdrawn = 0;
       await run(async () => { withdrawn = (await A.del({ scope, path })).withdrawnShares || 0; });
       if (withdrawn) setNotice(`« ${entry.name} » supprimé. La soumission en correction et/ou le partage en collaboration ${withdrawn > 1 ? "ont aussi été retirés" : "a aussi été retiré"}.`);
       return;
     }
-    if (confirm(`Supprimer « ${entry.name} » ?`)) void run(() => A.del({ scope, path }));
+    if (await confirm({ title: "Supprimer ce fichier ?", message: `Supprimer « ${entry.name} » ?`, confirmLabel: "Supprimer", danger: true })) void run(() => A.del({ scope, path }));
   };
 
   const filtered = useMemo(() => list.filter((e) => e.name.toLocaleLowerCase("fr").includes(query.toLocaleLowerCase("fr"))), [list, query]);
@@ -409,9 +421,9 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
       <div className="workspace-heading">
         <div><div className="eyebrow">{me.sheetName} <span>›</span> {place}</div><h1>{place}</h1><p>{subtitle}</p></div>
         <div className="workspace-actions">
-          {canWrite && <button onClick={() => { setCreateKind("folder"); setCreateName(""); }}><FolderPlus size={16} /> Nouveau dossier</button>}
-          {canWrite && <button onClick={() => void chooseFolder()}><Folder size={16} /> Importer un dossier</button>}
-          {canWrite && <button onClick={() => void chooseFiles()}><Upload size={16} /> Importer</button>}
+          {canWrite && <button disabled={confirming || uploading} onClick={() => { setCreateKind("folder"); setCreateName(""); }}><FolderPlus size={16} /> Nouveau dossier</button>}
+          {canWrite && <button disabled={confirming || uploading} onClick={() => void chooseFolder()}>{uploading ? <LoaderCircle className="spin" size={16} /> : <Folder size={16} />} Importer un dossier</button>}
+          {canWrite && <button disabled={confirming || uploading} onClick={() => void chooseFiles()}>{uploading ? <LoaderCircle className="spin" size={16} /> : <Upload size={16} />} Importer</button>}
           {canWrite && <button className="primary" onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={17} /> Créer</button>}
           <input ref={input} type="file" multiple hidden onChange={(e) => { if (e.target.files) { setResumeNeedsReselect(false); void upload(e.target.files).then(() => { e.target.value = ""; }); } }} />
           <input ref={folderInput} type="file" multiple hidden onChange={(e) => { if (e.target.files) { setResumeNeedsReselect(false); void upload(e.target.files).then(() => { e.target.value = ""; }); } }} />
@@ -422,7 +434,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
           {crumbs.map((c, i) => <span key={i}><span className="crumb-sep">/</span><button onClick={() => setDir(crumbs.slice(0, i + 1).join("/"))}>{c}</button></span>)}</div>
         <label className="search-box"><Search size={16} /><input aria-label="Rechercher dans ce dossier" placeholder="Rechercher dans ce dossier…" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
       </div>
-      {resumableTransfer && <div className="workspace-alert transfer-recovery-banner"><span><b>Transfert à reprendre</b><small>{savedSource && !resumeNeedsReselect ? `« ${savedSource.name} » est mémorisé. Reprends l’envoi sans rechoisir les fichiers.` : resumablePersistentPicker ? "Cette ancienne sélection ne peut pas être retrouvée. Choisis la source une dernière fois pour activer la reprise automatique." : "Dans cette version, la source ne peut pas être mémorisée. Rechoisis le dossier ou les fichiers : les morceaux déjà envoyés seront repris depuis le serveur, sans tout renvoyer."}</small></span><button disabled={savedSourcePermission === "loading"} onClick={() => savedSource && !resumeNeedsReselect ? void resumeSavedTransfer(true) : resumableTransfer.mode === "folder" ? void chooseFolder() : void chooseFiles()}>{savedSourcePermission === "loading" ? "Recherche des fichiers…" : savedSource && !resumeNeedsReselect ? savedSourcePermission === "granted" ? "Reprendre" : "Autoriser et reprendre" : resumableTransfer.mode === "folder" ? "Choisir le dossier" : "Choisir les fichiers"}</button><button aria-label="Ne plus proposer cette reprise" title="Ne plus proposer cette reprise" onClick={clearTransfer}><X size={15} /></button></div>}
+      {resumableTransfer && <div className="workspace-alert transfer-recovery-banner"><span><b>Transfert à reprendre</b><small>{savedSource && !resumeNeedsReselect ? `« ${savedSource.name} » est mémorisé. Reprends l’envoi sans rechoisir les fichiers.` : resumablePersistentPicker ? "Cette ancienne sélection ne peut pas être retrouvée. Choisis la source une dernière fois pour activer la reprise automatique." : "Dans cette version, la source ne peut pas être mémorisée. Rechoisis le dossier ou les fichiers : les morceaux déjà envoyés seront repris depuis le serveur, sans tout renvoyer."}</small></span><button disabled={savedSourcePermission === "loading" || confirming || uploading} onClick={() => savedSource && !resumeNeedsReselect ? void resumeSavedTransfer(true) : resumableTransfer.mode === "folder" ? void chooseFolder() : void chooseFiles()}>{uploading ? "Import en cours…" : savedSourcePermission === "loading" ? "Recherche des fichiers…" : savedSource && !resumeNeedsReselect ? savedSourcePermission === "granted" ? "Reprendre" : "Autoriser et reprendre" : resumableTransfer.mode === "folder" ? "Choisir le dossier" : "Choisir les fichiers"}</button><button aria-label="Ne plus proposer cette reprise" title="Ne plus proposer cette reprise" onClick={clearTransfer}><X size={15} /></button></div>}
       {progress && <div className={`upload-progress ${progress.error ? "has-error" : ""}`}>
         <div className="upload-progress-icon">{progress.error ? <X size={17} /> : progress.percent === null ? <LoaderCircle className="spin" size={17} /> : <Upload size={17} />}</div>
         <div className="upload-progress-body"><div><b>{progress.error || progress.name}</b><span>{progress.phase} · {progress.index + 1}/{progress.total}</span></div><div className="progress-track"><i className={progress.percent === null ? "indeterminate" : ""} style={progress.percent === null ? undefined : { width: `${overallProgress}%` }} /></div></div>
@@ -475,6 +487,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         </div>}
         <div className="create-modal-actions"><button onClick={() => setCreateKind(null)}>Annuler</button><button className="primary" disabled={!createName.trim()} onClick={() => void create()}>{createKind === "folder" ? "Créer le dossier" : "Créer et ouvrir"}</button></div>
       </div></div>}
+      {dialog}
     </section>
   </div>;
 }

@@ -4,6 +4,7 @@ import { WordCanvas, type EditorHandle } from "@forevka/wordcanvas";
 import { diffWords } from "diff";
 import { A, type Correction, type Me, type PresenceInfo, type PresenceUser, type ScribeErrorDetails, type Version } from "./api";
 import ShareDialog from "./ShareDialog";
+import { useConfirm } from "./confirm-dialog";
 import type { Open } from "./App";
 import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
 import { docxToWordDocument } from "./word-document";
@@ -104,6 +105,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [correction, setCorrection] = useState<Correction | null>(null);
   const [sentToTeacher, setSentToTeacher] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
+  const { confirm, dialog, confirming } = useConfirm();
   // Collaboration (issue #4) : verrou d'édition à bail, présence, conflit explicite.
   const baseMtime = useRef<number | null>(null);
   const holdsLock = useRef(false);
@@ -319,7 +321,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     finally { setHistoryLoading(false); }
   };
   const restore = async () => {
-    if (selectedVersion === null || !confirm("Restaurer cette version du document ?")) return;
+    if (selectedVersion === null || !await confirm({ title: "Restaurer cette version ?", message: "Restaurer cette version du document ?", confirmLabel: "Restaurer" })) return;
     try {
       // Checkpoint the current editor state first so restoring never discards unsaved work.
       if (!await save(true)) return;
@@ -372,8 +374,8 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       else setMessage((e as Error).message);
     }
   };
-  const reloadFromServer = () => {
-    if (!confirm("Recharger la dernière version du serveur ? Tes modifications non enregistrées seront perdues.")) return;
+  const reloadFromServer = async () => {
+    if (!await confirm({ title: "Recharger la dernière version ?", message: "Recharger la dernière version du serveur ? Tes modifications non enregistrées seront perdues.", confirmLabel: "Recharger" })) return;
     applyConflict(null); setLockedBy(null); setLockLost(false); holdsLock.current = false;
     skipLeave.current = true; setReloadToken((t) => t + 1);
   };
@@ -397,6 +399,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   };
 
   return <section className="canvas-word-editor">
+    {dialog}
     <div className="canvas-word-topbar">
       <button onClick={async () => { if (editable && !conflictRef.current && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
       <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant · DOCX" : editable ? "Document DOCX · WordScribe" : "Lecture seule · DOCX"}{open.ownerName ? ` · partagé par ${open.ownerName}` : ""}</small></div></div>
@@ -459,7 +462,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         </nav>
         <div className="history-compare">
           {selectedVersion === null ? <div className="history-empty-preview">Sélectionne une version pour la prévisualiser avant restauration.</div> : <>
-            <div className="history-compare-heading"><div><small>COMPARAISON</small><b>{versions.find((version) => version.at === selectedVersion)?.by || "Version sélectionnée"}</b><span>{fmtDate(selectedVersion)}</span></div>{editable && <button className="primary history-restore" onClick={() => void restore()}><History size={15} /> Restaurer cette version</button>}</div>
+            <div className="history-compare-heading"><div><small>COMPARAISON</small><b>{versions.find((version) => version.at === selectedVersion)?.by || "Version sélectionnée"}</b><span>{fmtDate(selectedVersion)}</span></div>{editable && <button className="primary history-restore" disabled={confirming} onClick={() => void restore()}><History size={15} /> Restaurer cette version</button>}</div>
             <p className="history-preview-note">Compare les deux aperçus avant de restaurer. Les ajouts sont en vert et les suppressions en rouge.</p>
             {historyError && <div className="history-preview-error">Aperçu indisponible : {historyError}</div>}
             {historyValue && historyCurrent && <div className="history-diff-card"><b>Différences textuelles</b><pre className="history-text-diff">{diffWords(documentWords(historyValue), documentWords(historyCurrent)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>)}{!documentWords(historyValue).trim() && !documentWords(historyCurrent).trim() && <span className="history-no-diff">Aucun texte détecté dans ces versions. Consulte les aperçus ci-dessous.</span>}</pre></div>}
@@ -482,7 +485,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         : "Ce document a été modifié par quelqu’un d’autre depuis son ouverture. Ton enregistrement a été refusé pour ne pas écraser ses changements."}</p>
       <p className="muted">Tes modifications sont toujours dans cet onglet. Choisis comment continuer :</p>
       <div className="collab-conflict-actions">
-        <button className="primary" onClick={() => reloadFromServer()}>Recharger la dernière version</button>
+        <button className="primary" disabled={confirming} onClick={() => void reloadFromServer()}>Recharger la dernière version</button>
         <button disabled={copyBusy} onClick={() => void saveCopy()}>{copyBusy ? "Enregistrement…" : "Enregistrer une copie dans mon espace"}</button>
         <button onClick={() => { applyConflict(null); void openHistory(true); }}>Comparer avec l’historique</button>
       </div>

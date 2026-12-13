@@ -22,6 +22,9 @@ table{width:100%;border-collapse:collapse}td{padding:8px 10px;border-bottom:1px 
 .acts{text-align:right;white-space:nowrap}.acts button{margin-left:6px;padding:2px 8px;font-size:13px}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:grid;place-items:center;z-index:10}
 .box{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:18px;width:min(460px,92vw);display:flex;flex-direction:column;gap:10px}
+.confirm-box h2{margin:0;font-size:17px}
+.confirm-box p{margin:0;white-space:pre-line;line-height:1.55}
+.confirm-box button.danger{background:var(--red);border-color:var(--red);color:#fff}
 .list{max-height:200px;overflow:auto;display:flex;flex-direction:column;gap:4px;border:1px solid var(--line);border-radius:6px;padding:8px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row input{flex:1;min-width:160px}
 .editor{display:flex;flex-direction:column;position:relative;height:100%}

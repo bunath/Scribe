@@ -161,6 +161,14 @@ export function isTransferFileComplete(file: { path: string; size: number; lastM
 }
 
 export function beginTransfer(job: Omit<TransferSnapshot, "status" | "index" | "name" | "phase" | "percent" | "bytesDone" | "error" | "startedAt" | "updatedAt"> & { total: number; name: string }) {
+  // Garde anti-double-démarrage (déc. 2026) : un second appel pour le
+  // MÊME transfert pendant qu'il est actif — double-clic sur
+  // « Reprendre », remontage du composant pendant la reprise — ne doit
+  // pas réinitialiser sa progression. Une NOUVELLE sélection (autre
+  // source, autre dossier) reste autorisée : elle remplace le transfert
+  // en cours, comme avant. L'appelant (Files.upload) refuse aussi le
+  // démarrage ; ceci est le filet de sécurité au niveau du store.
+  if (snapshot?.status === "active" && snapshot.scope === job.scope && snapshot.dir === job.dir && (snapshot.sourceId ?? null) === (job.sourceId ?? null)) return;
   const previous = snapshot;
   const resume = !!previous && previous.scope === job.scope && previous.dir === job.dir && previous.sourceId === job.sourceId && previous.status !== "complete";
   const now = Date.now();
@@ -252,6 +260,18 @@ export function markTransferOffline(message: string) {
   disarmStallWatchdog();
   notify(true);
   activeController?.abort();
+}
+
+/**
+ * Reprise automatique après coupure serveur (déc. 2026) : un import
+ * arrêté par `markTransferOffline` — statut « error », phase « Serveur
+ * indisponible » — peut reprendre tout seul quand le serveur revient
+ * (le contrôle de santé d'App.tsx le relance via resumeTransfer). Un
+ * transfert arrêté pour une autre raison (blocage, erreur de fichier,
+ * pause) ne reprend jamais tout seul : l'utilisateur clique « Reprendre ».
+ */
+export function shouldAutoResumeAfterServerReturn(saved: TransferSnapshot | null): boolean {
+  return !!saved && saved.status === "error" && saved.phase === "Serveur indisponible";
 }
 
 export function clearTransfer() {

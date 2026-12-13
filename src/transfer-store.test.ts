@@ -170,3 +170,30 @@ test("touchTransfer signale une activité sans changer la progression", async ()
   assert.equal(touched.percent, null);
   assert.ok((touched.updatedAt || 0) >= (started.updatedAt || 0));
 });
+
+test("reprise auto après coupure serveur : seul un transfert arrêté par le serveur est éligible", async () => {
+  const store = await freshStore();
+  // Rien à reprendre sans instantané.
+  assert.equal(store.shouldAutoResumeAfterServerReturn(null), false);
+  // Arrêté par le serveur indisponible : éligible.
+  assert.equal(store.shouldAutoResumeAfterServerReturn(pendingSnapshot({ status: "error", phase: "Serveur indisponible" })), true);
+  // Arrêté pour une autre raison (blocage, erreur de fichier) : pas de
+  // reprise auto, l'utilisateur clique « Reprendre » lui-même.
+  assert.equal(store.shouldAutoResumeAfterServerReturn(pendingSnapshot({ status: "error", phase: "Transfert bloqué" })), false);
+  assert.equal(store.shouldAutoResumeAfterServerReturn(pendingSnapshot({ status: "error", phase: "Import terminé avec des erreurs" })), false);
+  assert.equal(store.shouldAutoResumeAfterServerReturn(pendingSnapshot({ status: "paused", phase: "En pause" })), false);
+  assert.equal(store.shouldAutoResumeAfterServerReturn(pendingSnapshot({ status: "complete", phase: "Import terminé" })), false);
+});
+
+test("beginTransfer refuse un second démarrage tant qu'un transfert est actif", async () => {
+  const store = await freshJobStore();
+  const first = store.getTransferSnapshot();
+  assert.equal(first.status, "active");
+  // Un second démarrage du MÊME transfert (même scope, dossier et source)
+  // ne doit pas réinitialiser la progression du premier.
+  store.beginTransfer({ scope: "me", dir: "", mode: "files", total: 5, totalBytes: 5000, name: "5 fichiers" });
+  const kept = store.getTransferSnapshot();
+  assert.equal(kept.total, first.total);
+  assert.equal(kept.totalBytes, first.totalBytes);
+  assert.equal(kept.name, first.name);
+});

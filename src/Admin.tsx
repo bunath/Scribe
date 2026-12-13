@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { A, type Code, type Rule } from "./api";
 import { esc, exportPdf } from "./util";
+import { useConfirm } from "./confirm-dialog";
 
 const printCodes = (codes: Code[]) =>
   exportPdf("Codes Scribe", `<h2>Martinews Scribe — codes de première connexion</h2><table border="1" cellpadding="6" style="border-collapse:collapse;width:100%"><tr><th>Nom</th><th>Identifiant</th><th>Code</th></tr>${codes.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.user)}</td><td><b>${c.code}</b></td></tr>`).join("")}</table><p>À la première connexion : nom de la feuille + identifiant + code, puis choisis ton mot de passe.</p>`);
@@ -12,12 +13,14 @@ export default function Admin() {
   const [rules, setRules] = useState<Rule[]>([]);
   const [email, setEmail] = useState("");
   const [msg, setMsg] = useState("");
+  const { confirm, dialog, confirming } = useConfirm();
   const load = () => { A.adminUsers().then(setUsers); A.rules().then(setRules); A.settings().then((s) => setEmail(s.teacherEmail)); };
   useEffect(load, []);
   const run = (fn: () => Promise<unknown>, ok = "Fait ✓") => fn().then(() => { setMsg(ok); load(); }).catch((e) => setMsg(e.message));
 
   return (
     <div className="admin">
+      {dialog}
       {msg && <p className="banner">{msg}</p>}
       <section>
         <h3>Comptes</h3>
@@ -29,7 +32,7 @@ export default function Admin() {
         </tbody></table>
         <div className="row">
           <button disabled={!sel.length} onClick={() => run(async () => setCodes((await A.regenerate(sel)).users), "Nouveaux codes générés")}>Régénérer le code ({sel.length})</button>
-          <button onClick={() => confirm("Régénérer le code de TOUTES les personnes ?") && run(async () => setCodes((await A.regenerate([])).users), "Codes générés")}>Tout régénérer</button>
+          <button disabled={confirming} onClick={async () => { if (await confirm({ title: "Tout régénérer ?", message: "Régénérer le code de TOUTES les personnes ?", confirmLabel: "Tout régénérer", danger: true })) run(async () => setCodes((await A.regenerate([])).users), "Codes générés"); }}>Tout régénérer</button>
         </div>
         {codes.length > 0 && <div className="codes"><b>Codes (affichés une seule fois) :</b>
           <ul>{codes.map((c) => <li key={c.id}>{c.name} — <code>{c.user}</code> — <code>{c.code}</code></li>)}</ul>

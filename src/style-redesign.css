@@ -734,8 +734,8 @@
 .transfer-details-kicker { color: var(--acc); font-size: 10px; font-weight: 800; letter-spacing: .13em; }
 .transfer-details-header h1 { margin: 7px 0 4px; font-size: clamp(27px, 3.4vw, 38px); letter-spacing: -.035em; }
 .transfer-details-header p { margin: 0; color: var(--muted); font-size: 13px; }
-.transfer-job-card { margin-top: 25px; padding: clamp(18px, 3vw, 28px); border: 1px solid var(--line); border-radius: 17px; background: color-mix(in srgb, var(--panel) 95%, #7184a5 5%); box-shadow: 0 16px 48px rgba(0,0,0,.12); }
-.transfer-job-topline { display: flex; align-items: center; gap: 14px; }
+.transfer-job-card { min-width: 0; margin-top: 25px; padding: clamp(18px, 3vw, 28px); border: 1px solid var(--line); border-radius: 17px; background: color-mix(in srgb, var(--panel) 95%, #7184a5 5%); box-shadow: 0 16px 48px rgba(0,0,0,.12); }
+.transfer-job-topline { display: flex; align-items: center; gap: 14px; min-width: 0; }
 .transfer-job-icon { flex: 0 0 48px; width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid color-mix(in srgb, var(--acc) 25%, var(--line)); border-radius: 14px; color: var(--acc); background: color-mix(in srgb, var(--acc) 11%, var(--panel)); }
 .transfer-job-complete .transfer-job-icon { color: #43d5a2; background: rgba(67,213,162,.1); }
 .transfer-job-error .transfer-job-icon { color: #ff777d; background: rgba(235,84,95,.1); }
@@ -760,17 +760,22 @@
 .transfer-job-metrics span { margin-bottom: 6px; color: var(--muted); font-size: 10px; }
 .transfer-job-metrics b { display: flex; align-items: center; gap: 5px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .transfer-job-metrics small { color: var(--muted); font-size: 10px; font-weight: 500; }
-.transfer-current-file { display: flex; align-items: center; gap: 11px; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--bg) 60%, transparent); }
+.transfer-current-file { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--bg) 60%, transparent); }
 .transfer-current-file-icon { flex: 0 0 36px; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px; color: var(--acc); background: color-mix(in srgb, var(--acc) 13%, var(--bg)); }
 .transfer-current-file > span:nth-child(2) { min-width: 0; flex: 1; }
 .transfer-current-file small,.transfer-current-file b { display: block; }
 .transfer-current-file small { color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .1em; }
 .transfer-current-file b { overflow: hidden; margin-top: 3px; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.transfer-current-file > strong { color: var(--muted); font-size: 11px; }
-.transfer-job-error,.transfer-resume-note { display: flex; align-items: flex-start; gap: 10px; margin-top: 15px; padding: 12px; border-radius: 11px; font-size: 12px; line-height: 1.5; }
-.transfer-job-error { border: 1px solid rgba(235,84,95,.25); color: #ff8c91; background: rgba(235,84,95,.07); }
-.transfer-job-error span,.transfer-job-error b,.transfer-job-error small { display: block; }
-.transfer-job-error small { margin-top: 3px; color: #d7a4a7; }
+.transfer-current-file > strong { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+/* L'encadré d'erreur a sa propre classe (transfer-job-error-box) : avant,
+ *  il partageait `transfer-job-error` avec la carte (`transfer-job-${status}`),
+ *  donc la carte en erreur devenait `display: flex` en ligne et tous ses
+ *  blocs s'alignaient en rangée — le dernier fichier traité débordait à
+ *  droite de l'écran et le pourcentage était coupé. */
+.transfer-job-error-box,.transfer-resume-note { display: flex; align-items: flex-start; gap: 10px; margin-top: 15px; padding: 12px; border-radius: 11px; font-size: 12px; line-height: 1.5; }
+.transfer-job-error-box { border: 1px solid rgba(235,84,95,.25); color: #ff8c91; background: rgba(235,84,95,.07); }
+.transfer-job-error-box span,.transfer-job-error-box b,.transfer-job-error-box small { display: block; }
+.transfer-job-error-box small { margin-top: 3px; color: #d7a4a7; }
 .transfer-resume-note { border: 1px solid color-mix(in srgb, var(--acc) 22%, var(--line)); color: var(--muted); background: color-mix(in srgb, var(--acc) 6%, transparent); }
 .transfer-details.empty { display: grid; min-height: 60vh; align-content: center; justify-items: center; text-align: center; }
 .transfer-details-empty-icon { width: 55px; height: 55px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 17px; color: var(--acc); background: color-mix(in srgb, var(--acc) 9%, var(--panel)); }

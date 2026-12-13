@@ -11,7 +11,7 @@ const patch = path.join(root, "patches", "openreel-scribe.patch");
 const toolsRoot = path.join(root, "public", "tools");
 const destination = path.join(toolsRoot, "openreel");
 const marker = path.join(root, "outputs", "openreel-build.sha256");
-const commit = "b8f00fd2f1aa3b40baaf5730eb34ca7ca1cd396f";
+const commit = "1bcacd62f67b702a987d15033b9f1db6b2c49b0e";
 const repository = "https://github.com/bunath/videoscribe.git";
 const force = process.argv.includes("--force");
 const buildSignature = createHash("sha256").update(commit).update(readFileSync(patch)).digest("hex");
@@ -93,3 +93,4 @@ publish(dist);
 mkdirSync(path.dirname(marker), { recursive: true });
 writeFileSync(marker, `${buildSignature}\n`, "utf8");
 console.log("OpenReel est intégré dans public/tools/openreel. Le serveur distant ne sert que l’API et les fichiers.");
+

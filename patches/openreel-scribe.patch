@@ -96,6 +96,15 @@ index f1cea80..a9ec437 100644
  function App() {
    const activeModal = useUIStore((state) => state.activeModal);
    const closeModal = useUIStore((state) => state.closeModal);
+@@ -85,7 +142,7 @@ function App() {
+   const [isRecovering, setIsRecovering] = useState(false);
+   const createNewProject = useProjectStore((state) => state.createNewProject);
+   const hasOpenProject = useProjectStore((state) => state.hasOpenProject);
+   const { isChecking, showDialog, availableSaves, recover, dismiss, clearAll } =
+-    useProjectRecovery();
++    useProjectRecovery(!SCRIBE_EMBEDDED);
+ 
+   const { route, params, navigate, parsedDimensions, fps } = useRouter();
 @@ -100,12 +157,186 @@ function App() {
      };
    }, []);
@@ -1230,3 +1239,4 @@ index 15464f4..98317cd 100644
    /** File hint stored in JSON for cross-session/cross-machine asset matching */
    /**
     * Desktop: this file is decoded by the native (ffmpeg) path because WebCodecs cannot read its codec
+

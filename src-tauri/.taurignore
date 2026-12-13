@@ -1,0 +1,8 @@
+# Dossiers de build : jamais surveillés par `tauri dev`.
+# Sans ça, le watcher essaie de surveiller les .exe / .pdb / .dll verrouillés
+# de src-tauri/target/debug/build/... et spamme en rouge, sur Windows :
+# « file watcher error: EBUSY: resource busy or locked, watch ... ».
+# Ces erreurs n’empêchent pas l’app de marcher, ce sont du bruit.
+# Secours si le watcher gêne quand même : `pnpm tauri dev --no-watch`.
+target/
+gen/

@@ -23,7 +23,7 @@ Le tronc commun est collaboratif par défaut ; l’enseignant peut restreindre d
 Le workflow Pages construit puis publie le site à chaque push sur `main` (dans GitHub, choisir **Settings > Pages > GitHub Actions**). Les bundles compilés ne sont pas conservés comme sources Git.
 
 ## App Tauri
-Avec pnpm, `pnpm install` puis `pnpm tauri dev` fonctionne aussi ; le script de compilation de `protobufjs` est autorisé dans `pnpm-workspace.yaml`.
+Avec pnpm, `pnpm install` puis `pnpm tauri dev` fonctionne aussi ; les scripts de compilation de `esbuild` (binaire indispensable à Vite, installé par son `postinstall`) et de `protobufjs` sont autorisés dans `pnpm-workspace.yaml`. N'utiliser qu'un seul gestionnaire de paquets (pnpm) pour ce dépôt : ne pas mélanger `npm install` et `pnpm install` dans le même `node_modules`, sinon pnpm déplace les paquets installés par npm vers `node_modules/.ignored`.
 `npm ci && npm run tauri dev` / `npm run tauri build`. La clé publique est déjà configurée dans `src-tauri/tauri.conf.json`.
 La clé privée de signature existe uniquement dans `.tauri/scribe.key` sur la machine de développement ; ce dossier est ignoré par Git et exclu du ZIP. Avant une release, ajoute son contenu comme secret GitHub Actions `TAURI_SIGNING_PRIVATE_KEY`. Si tu remplaces cette paire, mets à jour `plugins.updater.pubkey` avec la nouvelle clé publique. Le secret de mot de passe est facultatif.
 

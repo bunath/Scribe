@@ -15,6 +15,4 @@ server/.env
 /docs/startup/
 /docs/tools/
 /public/tools/
-/patches/openreel-scribe.patch
-/scripts/build-video-tools.ps1
 tsconfig.tsbuildinfo

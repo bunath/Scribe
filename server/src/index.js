@@ -391,7 +391,7 @@ const isWordDoc = (p) => p.endsWith(".word.json");
 const isWordDocx = (p) => p.toLowerCase().endsWith(".docx");
 const isWordDocument = (p) => isWordDoc(p) || isWordDocx(p);
 const isSheet = (p) => p.endsWith(".sheet.json");
-const isVideoProject = (p) => p.endsWith(".video.json");
+const isVideoProject = (p) => /\.(?:video\.json|videoscribe)$/i.test(p);
 const isVersionable = (p) => isDoc(p) || isWordDocument(p) || isSheet(p) || isVideoProject(p) || p.endsWith(".slides.json") || p.endsWith(".canvas.json");
 const isCollaborative = (p) => isWordDocument(p);
 

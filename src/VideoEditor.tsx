@@ -1,0 +1,438 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowUp, FileAudio, FileImage, FileVideo, Film, Folder, History, LoaderCircle, LockKeyhole, Save } from "lucide-react";
+import { A, type Entry, type Loc, type Version } from "./api";
+import type { Open } from "./App";
+import { docTitle, ext, fmtSize } from "./util";
+
+type OpenReelMedia = { id: string; name?: string; scribeFile?: string; scribeReference?: { scope: "me" | "shared"; path: string }; metadata?: { fileSize?: number }; [key: string]: unknown };
+type OpenReelProject = { id: string; mediaLibrary?: { items?: OpenReelMedia[] }; tracks?: { items?: unknown[] }[]; [key: string]: unknown };
+type VideoScribeFile = { schemaVersion: 1; editor: "openreel"; project: OpenReelProject | null };
+type SaveState = "loading" | "saved" | "dirty" | "saving" | "error";
+type ScribeMessage = { type?: string; project?: OpenReelProject; mediaId?: string; name?: string; path?: string; blob?: Blob; requestId?: string; message?: string; reference?: { scope: "me" | "shared"; path: string } };
+
+const emptyFile = (): VideoScribeFile => ({ schemaVersion: 1, editor: "openreel", project: null });
+const safePart = (value: string) => value.replace(/[\\/<>:"|?*]/g, "-").slice(0, 150) || "media";
+const assetLoc = (project: Loc, filename: string): Loc => project.share
+  ? { share: project.share, asset: filename }
+  : { scope: project.scope || "me", path: `${project.path || ""}.assets/${filename}` };
+const siblingLoc = (project: Loc, filename: string): Loc => {
+  if (project.share) return { share: project.share, asset: filename };
+  const path = project.path || "";
+  const directory = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
+  return { scope: project.scope || "me", path: `${directory}${filename}` };
+};
+const asVideoFile = (value: unknown): VideoScribeFile => {
+  if (!value || typeof value !== "object") throw new Error("Ce fichier n’est pas un projet VideoScribe valide.");
+  const file = value as Partial<VideoScribeFile>;
+  if (file.schemaVersion !== 1 || file.editor !== "openreel" || (file.project !== null && typeof file.project !== "object")) {
+    throw new Error("Format VideoScribe non reconnu. Crée un nouveau projet pour utiliser OpenReel.");
+  }
+  return file as VideoScribeFile;
+};
+
+function projectSummary(project: OpenReelProject | null) {
+  if (!project) return { media: 0, clips: 0, size: 0, mediaNames: [] as string[], clipNames: [] as string[] };
+  const items = project.mediaLibrary?.items || [];
+  const tracks = project.tracks || [];
+  const clipItems = tracks.flatMap((track) => track.items || []);
+  const labelOf = (item: unknown) => {
+    if (!item || typeof item !== "object") return "Clip";
+    const value = item as Record<string, unknown>;
+    return String(value.label || value.name || value.asset_id || "Clip");
+  };
+  return {
+    media: items.length,
+    clips: clipItems.length,
+    size: items.reduce((count, media) => count + Number(media.metadata?.fileSize || 0), 0),
+    mediaNames: items.map((item) => item.name || item.scribeFile || "Média sans nom"),
+    clipNames: clipItems.map(labelOf),
+  };
+}
+
+export default function VideoEditor({ open, onClose }: { open: Open; onClose: () => void }) {
+  const title = docTitle(open.name);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const fileRef = useRef<VideoScribeFile>(emptyFile());
+  const uploadQueue = useRef<Promise<void>>(Promise.resolve());
+  const saveQueue = useRef<Promise<boolean>>(Promise.resolve(true));
+  const activeUploads = useRef(new Set<string>());
+  const autosaveTimer = useRef<number>();
+  const loadedFrame = useRef<Window | null>(null);
+  const pendingSave = useRef<((saved: boolean) => void) | null>(null);
+  const pendingSnapshot = useRef(false);
+  const saveTimeout = useRef<number>();
+  const [state, setState] = useState<SaveState>("loading");
+  const [loaded, setLoaded] = useState(false);
+  const [frameReady, setFrameReady] = useState(false);
+  const [frameError, setFrameError] = useState("");
+  const [message, setMessage] = useState("");
+  const [progress, setProgress] = useState<number | null>(null);
+  const [versions, setVersions] = useState<Version[] | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  const [preview, setPreview] = useState<VideoScribeFile | null>(null);
+  const [cloudOpen, setCloudOpen] = useState(false);
+  const [cloudScope, setCloudScope] = useState<"me" | "shared">("me");
+  const [cloudDir, setCloudDir] = useState("");
+  const [cloudEntries, setCloudEntries] = useState<Entry[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState("");
+
+  const toolUrl = (() => {
+    const base = new URL(import.meta.env.BASE_URL, document.baseURI);
+    const url = new URL("tools/openreel/index.html", base);
+    url.searchParams.set("embedded", "true");
+    url.hash = "/editor";
+    return url.toString();
+  })();
+  const origin = new URL(toolUrl).origin;
+
+  const saveProject = useCallback((snapshot = false): Promise<boolean> => {
+    if (!open.canWrite) return Promise.resolve(false);
+    const task = saveQueue.current.catch(() => false).then(async () => {
+      const current = fileRef.current;
+      const missingAssets = (current.project?.mediaLibrary?.items || []).filter((item) => Number(item.metadata?.fileSize || 0) > 0 && !item.scribeFile && !item.scribeReference);
+      if (missingAssets.length) {
+        setState(activeUploads.current.size ? "saving" : "error");
+        setMessage(activeUploads.current.size
+          ? `Envoi de ${activeUploads.current.size} média${activeUploads.current.size > 1 ? "s" : ""} dans Scribe…`
+          : "Un média n’a pas été enregistré dans Scribe. Réimporte-le dans OpenReel avant de fermer le projet.");
+        return false;
+      }
+      setState("saving");
+      try {
+        await A.write(open.loc, JSON.stringify(current), snapshot);
+        setState("saved");
+        setMessage("");
+        return true;
+      } catch (error) {
+        setState("error");
+        setMessage((error as Error).message || "La sauvegarde du projet a échoué.");
+        return false;
+      }
+    });
+    saveQueue.current = task;
+    return task;
+  }, [open.canWrite, open.loc]);
+
+  useEffect(() => {
+    let active = true;
+    setLoaded(false);
+    setState("loading");
+    fileRef.current = emptyFile();
+    void A.read(open.loc).then((content) => {
+      const parsed = asVideoFile(JSON.parse(content));
+      if (!active) return;
+      fileRef.current = parsed;
+      setState("saved");
+      setLoaded(true);
+    }).catch((error) => {
+      if (!active) return;
+      setState("error");
+      const reason = (error as Error).message || "Impossible de lire ce projet vidéo.";
+      setMessage(reason);
+      setFrameError(reason);
+    });
+    return () => { active = false; window.clearTimeout(autosaveTimer.current); };
+  }, [open.loc]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    let active = true;
+    let handshake = false;
+    loadedFrame.current = null;
+    setFrameReady(false);
+    setFrameError("");
+    const post = (data: Record<string, unknown>) => iframeRef.current?.contentWindow?.postMessage(data, origin);
+    const loadProject = () => {
+      const frame = iframeRef.current?.contentWindow;
+      if (!active || !frame || loadedFrame.current === frame) return;
+      loadedFrame.current = frame;
+      post({ type: "SCRIBE_LOAD", project: fileRef.current.project, name: title });
+    };
+    const handshakeTimer = window.setTimeout(() => {
+      if (active && !handshake) setFrameError("OpenReel ne répond pas. Reconstruis l’éditeur avec « pnpm video:build », puis relance Scribe.");
+    }, 15_000);
+
+    const onMessage = (event: MessageEvent<ScribeMessage>) => {
+      if (event.source !== iframeRef.current?.contentWindow || event.origin !== origin) return;
+      const data = event.data;
+      if (!data || typeof data.type !== "string") return;
+      if (data.type === "SCRIBE_READY") {
+        handshake = true;
+        window.clearTimeout(handshakeTimer);
+        setFrameReady(true);
+        loadProject();
+        return;
+      }
+      if (data.type === "SCRIBE_DIRTY" && data.project && typeof data.project.id === "string") {
+        fileRef.current = { schemaVersion: 1, editor: "openreel", project: data.project };
+        setState("dirty");
+        const missing = (data.project.mediaLibrary?.items || []).filter((item) => Number(item.metadata?.fileSize || 0) > 0 && !item.scribeFile && !item.scribeReference);
+        if (missing.length && !activeUploads.current.size) {
+          setState("error");
+          setMessage("Un média du projet n’a pas encore été envoyé à Scribe. Réimporte-le dans OpenReel.");
+          return;
+        }
+        setMessage(activeUploads.current.size ? `Envoi de ${activeUploads.current.size} média${activeUploads.current.size > 1 ? "s" : ""} dans Scribe…` : "");
+        window.clearTimeout(autosaveTimer.current);
+        autosaveTimer.current = window.setTimeout(() => {
+          void uploadQueue.current.then(() => saveProject());
+        }, 900);
+        return;
+      }
+      if (data.type === "SCRIBE_MEDIA" && data.mediaId) {
+        const mediaId = data.mediaId;
+        if (!(data.blob instanceof Blob) || !open.canWrite) {
+          post({ type: "SCRIBE_MEDIA_ERROR", mediaId, message: open.canWrite ? "Le média reçu est invalide." : "Ce projet est en lecture seule." });
+          return;
+        }
+        if (activeUploads.current.has(mediaId)) return;
+        activeUploads.current.add(mediaId);
+        const filename = `${safePart(mediaId)}-${safePart(data.name || "media")}`;
+        uploadQueue.current = uploadQueue.current.then(async () => {
+          if (!active) return;
+          setState("saving");
+          setMessage(`Import de ${data.name || filename} · préparation…`);
+          try {
+            const file = new File([data.blob!], filename, { type: data.blob!.type || "application/octet-stream", lastModified: Date.now() });
+            await A.uploadFile(assetLoc(open.loc, filename), file, (percent) => {
+              setProgress(percent);
+              setMessage(`Import de ${file.name} · ${percent}% · ${fmtSize(Math.round(file.size * percent / 100))} / ${fmtSize(file.size)}`);
+            });
+            const project = fileRef.current.project;
+            if (project?.mediaLibrary?.items) {
+              fileRef.current = { ...fileRef.current, project: { ...project, mediaLibrary: { ...project.mediaLibrary, items: project.mediaLibrary.items.map((item) => item.id === mediaId ? { ...item, scribeFile: filename } : item) } } };
+            }
+            post({ type: "SCRIBE_MEDIA_SAVED", mediaId, path: filename });
+            setMessage("Média enregistré dans le projet.");
+            window.clearTimeout(autosaveTimer.current);
+            autosaveTimer.current = window.setTimeout(() => { void saveProject(); }, 250);
+          } catch (error) {
+            post({ type: "SCRIBE_MEDIA_ERROR", mediaId, message: (error as Error).message });
+            setState("error");
+            setMessage(`Import du média impossible : ${(error as Error).message}`);
+          } finally {
+            activeUploads.current.delete(mediaId);
+            setProgress(null);
+          }
+        });
+        return;
+      }
+      if (data.type === "SCRIBE_MEDIA_REQUEST" && data.mediaId && (data.path || data.reference?.path)) {
+        const location = data.reference ? data.reference : assetLoc(open.loc, data.path!);
+        void A.fileUrl(location).then((url) => post({ type: "SCRIBE_MEDIA_URL", mediaId: data.mediaId, url })).catch((error) => {
+          post({ type: "SCRIBE_MEDIA_ERROR", mediaId: data.mediaId, message: (error as Error).message });
+          setState("error");
+          setMessage(`Impossible de charger le média « ${data.path || data.reference?.path} » : ${(error as Error).message}`);
+        });
+        return;
+      }
+      if (data.type === "SCRIBE_EXPORT" && data.requestId) {
+        const requestId = data.requestId;
+        if (!(data.blob instanceof Blob) || !data.blob.size || !open.canWrite) {
+          post({ type: "SCRIBE_EXPORT_ERROR", requestId, message: !open.canWrite ? "Ce projet est en lecture seule." : "Le fichier MP4 reçu est vide ou invalide." });
+          return;
+        }
+        if (activeUploads.current.has(requestId)) return;
+        activeUploads.current.add(requestId);
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const filename = `${safePart(title)}-${stamp}.mp4`;
+        uploadQueue.current = uploadQueue.current.then(async () => {
+          try {
+            const file = new File([data.blob!], filename, { type: "video/mp4", lastModified: Date.now() });
+            await A.uploadFile(siblingLoc(open.loc, filename), file, (percent) => {
+              setProgress(percent);
+              setMessage(`Enregistrement du MP4 · ${percent}% · ${fmtSize(Math.round(file.size * percent / 100))} / ${fmtSize(file.size)}`);
+            });
+            post({ type: "SCRIBE_EXPORT_SAVED", requestId, path: filename, name: filename });
+            setMessage(`Export enregistré : ${filename}`);
+          } catch (error) {
+            post({ type: "SCRIBE_EXPORT_ERROR", requestId, message: (error as Error).message });
+            setMessage(`Enregistrement du MP4 impossible : ${(error as Error).message}`);
+          } finally {
+            activeUploads.current.delete(requestId);
+            setProgress(null);
+          }
+        });
+        return;
+      }
+      if (data.type === "SCRIBE_SAVED") {
+        window.clearTimeout(saveTimeout.current);
+        void uploadQueue.current.then(async () => {
+          const saved = await saveProject(pendingSnapshot.current);
+          pendingSnapshot.current = false;
+          pendingSave.current?.(saved);
+          pendingSave.current = null;
+        });
+      }
+    };
+    window.addEventListener("message", onMessage);
+    const readyTimer = window.setInterval(() => post({ type: "SCRIBE_READY" }), 500);
+    return () => {
+      active = false;
+      window.clearTimeout(handshakeTimer);
+      window.clearTimeout(autosaveTimer.current);
+      window.clearTimeout(saveTimeout.current);
+      window.clearInterval(readyTimer);
+      window.removeEventListener("message", onMessage);
+    };
+  }, [loaded, open.canWrite, open.loc, origin, saveProject, title]);
+
+  const requestSave = useCallback((snapshot = false): Promise<boolean> => {
+    const frame = iframeRef.current?.contentWindow;
+    if (!frame || !frameReady) return saveProject(snapshot);
+    return new Promise((resolve) => {
+      pendingSnapshot.current = snapshot;
+      pendingSave.current = resolve;
+      window.clearTimeout(saveTimeout.current);
+      saveTimeout.current = window.setTimeout(() => {
+        void uploadQueue.current.then(() => saveProject(snapshot)).then((saved) => {
+          pendingSave.current?.(saved);
+          pendingSave.current = null;
+          pendingSnapshot.current = false;
+        });
+      }, 8_000);
+      frame.postMessage({ type: "SCRIBE_SAVE" }, origin);
+    });
+  }, [frameReady, origin, saveProject]);
+
+  const loadCloudFolder = async (scope: "me" | "shared", dir: string) => {
+    setCloudScope(scope);
+    setCloudDir(dir);
+    setCloudLoading(true);
+    setCloudError("");
+    try { setCloudEntries((await A.ls({ scope, path: dir })).entries); }
+    catch (error) { setCloudEntries([]); setCloudError((error as Error).message); }
+    finally { setCloudLoading(false); }
+  };
+
+  const cloudMediaType = (name: string): "video" | "audio" | "image" | null => {
+    const extension = ext(name);
+    if (["mp4", "webm", "mov", "m4v", "avi", "mkv", "mxf"].includes(extension)) return "video";
+    if (["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus"].includes(extension)) return "audio";
+    if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"].includes(extension)) return "image";
+    return null;
+  };
+
+  const openCloudPicker = () => {
+    setCloudOpen(true);
+    void loadCloudFolder("me", "");
+  };
+
+  const addCloudMedia = async (entry: Entry) => {
+    const kind = cloudMediaType(entry.name);
+    if (!kind || entry.type !== "file") return;
+    const path = cloudDir ? `${cloudDir}/${entry.name}` : entry.name;
+    const reference = { scope: cloudScope, path };
+    setCloudLoading(true);
+    setCloudError("");
+    try {
+      const [info, url] = await Promise.all([A.fileInfo(reference), A.fileUrl(reference)]);
+      iframeRef.current?.contentWindow?.postMessage({ type: "SCRIBE_ADD_CLOUD_MEDIA", mediaId: crypto.randomUUID(), name: entry.name, kind, size: info.size, url, reference }, origin);
+      setMessage(`${entry.name} ajouté comme lien depuis Scribe.`);
+      setCloudOpen(false);
+    } catch (error) { setCloudError(`Lien impossible à créer : ${(error as Error).message}`); }
+    finally { setCloudLoading(false); }
+  };
+
+  const showHistory = async () => {
+    try { setVersions(await A.versions(open.loc)); setSelectedVersion(null); setPreview(null); }
+    catch (error) { setMessage(`Historique indisponible : ${(error as Error).message}`); }
+  };
+
+  const selectVersion = async (at: number) => {
+    setSelectedVersion(at);
+    try { setPreview(asVideoFile(JSON.parse(await A.version(open.loc, at)))); }
+    catch (error) { setMessage(`Aperçu impossible : ${(error as Error).message}`); }
+  };
+
+  const restoreVersion = async () => {
+    if (selectedVersion === null || !preview) return;
+    const saved = await requestSave(true);
+    if (!saved) return;
+    try {
+      await A.write(open.loc, JSON.stringify(preview), true);
+      fileRef.current = preview;
+      iframeRef.current?.contentWindow?.postMessage({ type: "SCRIBE_LOAD", project: preview.project, name: title }, origin);
+      setVersions(null);
+      setPreview(null);
+      setSelectedVersion(null);
+      setState("saved");
+      setMessage("La version sélectionnée a été restaurée.");
+    } catch (error) { setMessage(`Restauration impossible : ${(error as Error).message}`); }
+  };
+
+  const leave = async () => {
+    if (activeUploads.current.size) await uploadQueue.current;
+    if (open.canWrite && frameReady && !(await requestSave())) return;
+    onClose();
+  };
+
+  const currentSummary = projectSummary(fileRef.current.project);
+  const previewSummary = projectSummary(preview?.project || null);
+  return <section className="video-editor" aria-label="Montage vidéo Scribe">
+    <header className="video-project-bar">
+      <button onClick={() => void leave()}><ArrowLeft size={16} /> Retour aux fichiers</button>
+      <span className="video-project-icon"><Film size={19} /></span>
+      <div className="video-project-title"><b>{title}</b><small>Montage vidéo · projet enregistré dans Scribe</small></div>
+      <span className="video-save-state" data-state={state} role="status" aria-live="polite">
+        {state === "loading" ? "Ouverture…" : state === "dirty" ? "Modifications…" : state === "saving" ? "Enregistrement…" : state === "error" ? "À vérifier" : "Enregistré"}
+      </span>
+      {open.canWrite && <>
+        <button disabled={state === "loading" || !frameReady} onClick={openCloudPicker}><Film size={16} /> Depuis Scribe</button>
+        <button disabled={state === "loading" || activeUploads.current.size > 0} title="Enregistrer maintenant" onClick={() => void requestSave()}><Save size={16} /> Enregistrer</button>
+        <button disabled={state === "loading"} onClick={() => void showHistory()}><History size={16} /> Versions</button>
+      </>}
+    </header>
+    {(message || progress !== null) && <div className="video-status" role={state === "error" ? "alert" : "status"}>
+      <span>{message || "Transfert en cours…"}</span>
+      {progress !== null && <><b>{progress}%</b><div className="video-status-track"><i style={{ width: `${progress}%` }} /></div></>}
+    </div>}
+    {!frameReady && !frameError && <div className="video-embed-loading"><LoaderCircle className="spin" size={22} />Ouverture de l’éditeur vidéo…</div>}
+    {frameError && <div className="video-embed-error" role="alert"><Film size={24} /><b>OpenReel ne s’est pas chargé</b><span>{frameError}</span></div>}
+    {loaded && <iframe ref={iframeRef} title={`OpenReel — ${title}`} src={toolUrl} hidden={!frameReady || !!frameError} allow="autoplay; camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write" referrerPolicy="no-referrer" />}
+    {!open.canWrite && frameReady && <div className="video-readonly-cover"><LockKeyhole size={21} /><b>Lecture seule</b><span>Ce projet est consultable sans droit de modification.</span></div>}
+    {cloudOpen && <div className="video-cloud-backdrop" onClick={() => setCloudOpen(false)}>
+      <section className="video-cloud-picker" role="dialog" aria-modal="true" aria-label="Ajouter un média depuis Scribe" onClick={(event) => event.stopPropagation()}>
+        <div className="video-cloud-heading"><span className="video-project-icon"><Film size={19} /></span><div><b>Ajouter depuis Scribe</b><small>Le média reste dans son dossier : seul un lien est ajouté au montage.</small></div><button onClick={() => setCloudOpen(false)}>Fermer</button></div>
+        <div className="video-cloud-scopes"><button className={cloudScope === "me" ? "selected" : ""} onClick={() => void loadCloudFolder("me", "")}>Mes dossiers</button><button className={cloudScope === "shared" ? "selected" : ""} onClick={() => void loadCloudFolder("shared", "")}>Tronc commun</button></div>
+        <div className="video-cloud-breadcrumbs"><button disabled={!cloudDir || cloudLoading} onClick={() => void loadCloudFolder(cloudScope, cloudDir.split("/").slice(0, -1).join("/"))}><ArrowUp size={14} /> Dossier parent</button><span>{cloudScope === "me" ? "Mes dossiers" : "Tronc commun"}{cloudDir && ` / ${cloudDir}`}</span></div>
+        {cloudError && <p className="video-cloud-error" role="alert">{cloudError}</p>}
+        <div className="video-cloud-list" aria-live="polite">
+          {cloudLoading && <div className="video-cloud-empty"><LoaderCircle className="spin" size={18} /> Chargement du dossier…</div>}
+          {!cloudLoading && !cloudEntries.length && !cloudError && <div className="video-cloud-empty">Ce dossier ne contient aucun fichier.</div>}
+          {!cloudLoading && [...cloudEntries].filter((entry) => entry.type !== "dir" || !entry.name.startsWith(".")).sort((a, b) => a.type === b.type ? a.name.localeCompare(b.name, "fr") : a.type === "dir" ? -1 : 1).map((entry) => {
+            const kind = cloudMediaType(entry.name);
+            const Icon = entry.type === "dir" ? Folder : kind === "video" ? FileVideo : kind === "audio" ? FileAudio : FileImage;
+            return <button key={`${entry.type}:${entry.name}`} className="video-cloud-entry" disabled={cloudLoading || (entry.type === "file" && !kind)} onClick={() => entry.type === "dir" ? void loadCloudFolder(cloudScope, cloudDir ? `${cloudDir}/${entry.name}` : entry.name) : void addCloudMedia(entry)}>
+              <span><Icon size={17} /></span><b>{entry.name}</b><small>{entry.type === "dir" ? "Dossier" : kind ? `${kind === "video" ? "Vidéo" : kind === "audio" ? "Audio" : "Image"} · ${fmtSize(entry.size || 0)}` : "Format non pris en charge"}</small>
+            </button>;
+          })}
+        </div>
+      </section>
+    </div>}
+    {versions && <aside className="video-history-panel" aria-label="Historique des versions">
+      <div className="video-history-heading"><div><b>Versions du projet</b><small>Conservées pendant 3 semaines</small></div><button onClick={() => { setVersions(null); setPreview(null); }}>Fermer</button></div>
+      <div className="video-history-content">
+        <div className="video-version-list">
+          {!versions.length && <p className="muted">Aucune version enregistrée pour le moment.</p>}
+          {versions.map((version) => <button key={version.at} className={selectedVersion === version.at ? "selected" : ""} onClick={() => void selectVersion(version.at)}>
+            <b>{new Date(version.at).toLocaleString("fr-FR")}</b><span>{version.by} · {fmtSize(version.size)}</span>
+          </button>)}
+        </div>
+        <div className="video-version-preview">
+          {!preview ? <p>Sélectionne une version pour voir son contenu avant restauration.</p> : <>
+            <b>Aperçu de la version</b>
+            <div className="video-preview-stats"><span><strong>{previewSummary.clips}</strong> éléments sur la timeline</span><span><strong>{previewSummary.media}</strong> médias liés</span><span><strong>{fmtSize(previewSummary.size)}</strong> de médias</span></div>
+            <div className="video-preview-lists"><div><b>Éléments du montage</b><span>{previewSummary.clipNames.length ? previewSummary.clipNames.join(" · ") : "Aucun clip"}</span></div><div><b>Médias liés</b><span>{previewSummary.mediaNames.length ? previewSummary.mediaNames.join(" · ") : "Aucun média"}</span></div></div>
+            <b>Projet actuel</b>
+            <div className="video-preview-stats"><span><strong>{currentSummary.clips}</strong> éléments sur la timeline</span><span><strong>{currentSummary.media}</strong> médias liés</span><span><strong>{fmtSize(currentSummary.size)}</strong> de médias</span></div>
+            <div className="video-preview-lists"><div><b>Éléments du montage</b><span>{currentSummary.clipNames.length ? currentSummary.clipNames.join(" · ") : "Aucun clip"}</span></div><div><b>Médias liés</b><span>{currentSummary.mediaNames.length ? currentSummary.mediaNames.join(" · ") : "Aucun média"}</span></div></div>
+            <p>La restauration remplace la timeline par la version choisie. Les médias importés restent dans le dossier du projet.</p>
+            {open.canWrite && <button className="primary" onClick={() => void restoreVersion()}>Restaurer cette version</button>}
+          </>}
+        </div>
+      </div>
+    </aside>}
+  </section>;
+}

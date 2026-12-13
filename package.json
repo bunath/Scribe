@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
-    "build:web": "tsc -b && vite build --outDir docs --emptyOutDir --base ./",
+    "build": "pnpm run video:ensure && tsc -b && vite build",
+    "build:web": "pnpm run video:ensure && tsc -b && vite build --outDir docs --emptyOutDir --base ./",
+    "video:ensure": "node scripts/build-video-tools.mjs",
+    "video:build": "node scripts/build-video-tools.mjs --force",
     "typecheck": "tsc -b",
     "lint": "tsc -b --noEmit",
     "tauri": "tauri",

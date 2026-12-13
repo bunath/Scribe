@@ -1,0 +1,1232 @@
+diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx
+index f1cea80..a9ec437 100644
+--- a/apps/web/src/App.tsx
++++ b/apps/web/src/App.tsx
+@@ -16,7 +16,7 @@ import { isDesktopRuntime } from "./components/onboarding/shell/useOnboardingGat
+ import { useRouter } from "./hooks/use-router";
+ import { useCollabInvite } from "./hooks/useCollabInvite";
+ import { useProjectRecovery } from "./hooks/useProjectRecovery";
+-import { SOCIAL_MEDIA_PRESETS, type SocialMediaCategory } from "@openreel/core";
++import { SOCIAL_MEDIA_PRESETS, type MediaItem, type Project, type SocialMediaCategory } from "@openreel/core";
+ 
+ import { getLoadedEditor, loadEditorModule } from "./editor-loader";
+ import { keyboardShortcuts } from "./services/keyboard-shortcuts";
+@@ -24,6 +24,7 @@ import { createEditorProject } from "./services/project-creation";
+ import { toast } from "./stores/notification-store";
+ import { useSceneDetectionDialogStore } from "./stores/scene-detection-dialog-store";
+ import { translateNow } from "@openreel/i18n/translate";
++import { isScribeEmbedded } from "./scribe-embed";
+ 
+ // Polls accepted KieAI generations; loads after first paint so the poller and the KieAI client are not in the startup chunk.
+ const KieAIPollerHost = lazy(() => import("./hooks/KieAIPollerHost"));
+@@ -60,6 +61,8 @@ const SearchModal = lazy(() =>
+ const SharePage = lazy(() =>
+   import("./pages/SharePage").then((m) => ({ default: m.SharePage })),
+ );
++const SCRIBE_EMBEDDED = isScribeEmbedded();
++
+ const LoadingSpinner: React.FC<{ message: string }> = ({ message }) => (
+   <div className="h-screen w-screen bg-background flex flex-col items-center justify-center">
+     <div className="w-10 h-10 border-2 border-primary border-t-transparent rounded-full animate-spin mb-3" />
+@@ -67,6 +70,9 @@ const LoadingSpinner: React.FC<{ message: string }> = ({ message }) => (
+   </div>
+ );
+ 
++const loadingMessage = (french: string, english: string) =>
++  SCRIBE_EMBEDDED ? french : english;
++
+ const PRESET_DIMENSIONS: Record<string, SocialMediaCategory> = {
+   "1080x1920": "tiktok",
+   "1920x1080": "youtube-video",
+@@ -75,6 +81,57 @@ const PRESET_DIMENSIONS: Record<string, SocialMediaCategory> = {
+   "1280x720": "youtube-video",
+ };
+ 
++type ScribeReference = { scope: "me" | "shared"; path: string };
++type ScribeMessage = { type?: string; project?: Project | null; name?: string; mediaId?: string; path?: string; url?: string; blob?: Blob; kind?: "video" | "audio" | "image"; size?: number; reference?: ScribeReference };
++
++function inspectLinkedMedia(url: string, type: "video" | "audio" | "image"): Promise<{ duration: number; width: number; height: number }> {
++  return new Promise((resolve) => {
++    const timeout = window.setTimeout(() => resolve({ duration: 0, width: 0, height: 0 }), 8_000);
++    if (type === "image") {
++      const image = new Image();
++      image.crossOrigin = "anonymous";
++      image.onload = () => { window.clearTimeout(timeout); resolve({ duration: 5, width: image.naturalWidth, height: image.naturalHeight }); };
++      image.onerror = () => { window.clearTimeout(timeout); resolve({ duration: 5, width: 0, height: 0 }); };
++      image.src = url;
++      return;
++    }
++    const media = document.createElement(type === "audio" ? "audio" : "video");
++    media.crossOrigin = "anonymous";
++    media.preload = "metadata";
++    media.onloadedmetadata = () => {
++      window.clearTimeout(timeout);
++      resolve({ duration: Number.isFinite(media.duration) ? media.duration : 0, width: "videoWidth" in media ? media.videoWidth : 0, height: "videoHeight" in media ? media.videoHeight : 0 });
++      media.removeAttribute("src");
++      media.load();
++    };
++    media.onerror = () => { window.clearTimeout(timeout); resolve({ duration: 0, width: 0, height: 0 }); };
++    media.src = url;
++  });
++}
++
++function sendToScribe(message: Record<string, unknown>) {
++  if (SCRIBE_EMBEDDED && window.parent !== window) window.parent.postMessage(message, window.location.origin);
++}
++
++function scribeProjectSnapshot(project: Project): Project {
++  // Keep the project file small and portable: media bytes and machine-local
++  // object URLs are stored by Scribe as separate assets.
++  const snapshot = JSON.parse(JSON.stringify(project, (key, value: unknown) =>
++    ["blob", "fileHandle", "thumbnailUrl", "waveformData", "filmstripThumbnails", "originalUrl"].includes(key)
++      ? undefined
++      : value,
++  )) as Project;
++  for (const item of snapshot.mediaLibrary.items) {
++    if (item.sourceFile?.path) {
++      Object.assign(item, { sourceFile: Object.fromEntries(Object.entries(item.sourceFile).filter(([key]) => key !== "path")) });
++    }
++    if (item.nativeSource) {
++      Object.assign(item, { nativeSource: Object.fromEntries(Object.entries(item.nativeSource).filter(([key]) => key !== "path")) });
++    }
++  }
++  return snapshot;
++}
++
+ function App() {
+   const activeModal = useUIStore((state) => state.activeModal);
+   const closeModal = useUIStore((state) => state.closeModal);
+@@ -100,12 +157,186 @@ function App() {
+     };
+   }, []);
+   useCollabInvite();
++  useEffect(() => {
++    if (!SCRIBE_EMBEDDED || window.parent === window) return;
++    let active = true;
++    let dirtyTimer: number | undefined;
++    let loadedProjectId: string | null = null;
++    const sentMedia = new Set<string>();
++    const requestedMedia = new Set<string>();
++
++    const sendSnapshot = () => {
++      if (!active || !loadedProjectId) return;
++      const current = useProjectStore.getState();
++      if (current.project.id !== loadedProjectId) return;
++      for (const item of current.project.mediaLibrary.items) {
++        if (item.blob instanceof Blob && !item.scribeFile && !sentMedia.has(item.id)) {
++          sentMedia.add(item.id);
++          sendToScribe({ type: "SCRIBE_MEDIA", mediaId: item.id, name: item.name, blob: item.blob });
++        }
++      }
++      try {
++        sendToScribe({ type: "SCRIBE_DIRTY", project: scribeProjectSnapshot(current.getFullProject()) });
++      } catch (error) {
++        console.error("Could not serialize Scribe video project", error);
++      }
++    };
++
++    const requestProjectMedia = (project: Project, refresh = false) => {
++      if (!active || project.id !== loadedProjectId) return;
++      for (const item of project.mediaLibrary.items) {
++        if ((!item.scribeFile && !item.scribeReference) || (requestedMedia.has(item.id) && !refresh)) continue;
++        requestedMedia.add(item.id);
++        sendToScribe({ type: "SCRIBE_MEDIA_REQUEST", mediaId: item.id, ...(item.scribeFile ? { path: item.scribeFile } : { reference: item.scribeReference }) });
++      }
++    };
++
++    const onMessage = (event: MessageEvent<ScribeMessage>) => {
++      if (event.source !== window.parent || event.origin !== window.location.origin) return;
++      const message = event.data;
++      if (!message || typeof message.type !== "string") return;
++
++      if (message.type === "SCRIBE_LOAD") {
++        window.clearInterval(readyTimer);
++        sentMedia.clear();
++        requestedMedia.clear();
++        if (message.project) {
++          loadedProjectId = message.project.id;
++          useProjectStore.getState().loadProject(message.project);
++          requestProjectMedia(useProjectStore.getState().project);
++        } else {
++          loadedProjectId = null;
++          createNewProject(message.name || "Nouveau montage Scribe");
++          loadedProjectId = useProjectStore.getState().project.id;
++        }
++        navigate("editor");
++        window.setTimeout(sendSnapshot, 500);
++        return;
++      }
++
++      if (message.type === "SCRIBE_ADD_CLOUD_MEDIA" && message.kind && message.name && message.url && message.reference) {
++        const mediaKind = message.kind;
++        const mediaName = message.name;
++        const mediaSize = Number(message.size || 0);
++        let linkedUrl: URL;
++        try { linkedUrl = new URL(message.url); } catch { return; }
++        if ((linkedUrl.protocol !== "https:" && linkedUrl.protocol !== "http:") || !message.reference.path || !loadedProjectId) return;
++        const reference = { scope: message.reference.scope, path: message.reference.path } as ScribeReference;
++        const mediaId = message.mediaId || crypto.randomUUID();
++        const currentProjectId = loadedProjectId;
++        void inspectLinkedMedia(linkedUrl.toString(), mediaKind).then((dimensions) => {
++          const current = useProjectStore.getState();
++          if (!active || current.project.id !== currentProjectId || current.project.mediaLibrary.items.some((item) => item.scribeReference?.scope === reference.scope && item.scribeReference.path === reference.path)) return;
++          const item: MediaItem = {
++            id: mediaId,
++            name: mediaName,
++            type: mediaKind,
++            fileHandle: null,
++            blob: null,
++            metadata: {
++              duration: dimensions.duration,
++              width: dimensions.width,
++              height: dimensions.height,
++              frameRate: 0,
++              codec: "",
++              sampleRate: 0,
++              channels: 0,
++              fileSize: mediaSize,
++              hasVideo: mediaKind === "video" || mediaKind === "image",
++              hasAudio: mediaKind === "audio",
++            },
++            thumbnailUrl: mediaKind === "image" ? linkedUrl.toString() : null,
++            waveformData: null,
++            originalUrl: linkedUrl.toString(),
++            scribeReference: reference,
++            isPlaceholder: false,
++            sourceFile: { name: mediaName, size: mediaSize, lastModified: 0 },
++            importedAt: Date.now(),
++          };
++          useProjectStore.setState({ project: { ...current.project, mediaLibrary: { ...current.project.mediaLibrary, items: [...current.project.mediaLibrary.items, item] }, modifiedAt: Date.now() } });
++        });
++        return;
++      }
++
++      if (message.type === "SCRIBE_SAVE") {
++        sendSnapshot();
++        sendToScribe({ type: "SCRIBE_SAVED" });
++        return;
++      }
++
++      if (message.type === "SCRIBE_MEDIA_SAVED" && message.mediaId && message.path) {
++        sentMedia.delete(message.mediaId);
++        useProjectStore.setState((current) => ({
++          project: {
++            ...current.project,
++            mediaLibrary: {
++              ...current.project.mediaLibrary,
++              items: current.project.mediaLibrary.items.map((item) => item.id === message.mediaId
++                ? { ...item, scribeFile: message.path }
++                : item),
++            },
++          },
++        }));
++        sendSnapshot();
++        return;
++      }
++
++      if (message.type === "SCRIBE_MEDIA_ERROR" && message.mediaId) {
++        sentMedia.delete(message.mediaId);
++        return;
++      }
++
++      if (message.type === "SCRIBE_MEDIA_URL" && message.mediaId && typeof message.url === "string") {
++        let validUrl: URL;
++        try { validUrl = new URL(message.url); } catch { return; }
++        if (validUrl.protocol !== "https:" && validUrl.protocol !== "http:") return;
++        useProjectStore.setState((current) => ({
++          project: {
++            ...current.project,
++            mediaLibrary: {
++              ...current.project.mediaLibrary,
++              items: current.project.mediaLibrary.items.map((item) => item.id === message.mediaId
++                ? { ...item, blob: null, fileHandle: null, originalUrl: validUrl.toString(), isPlaceholder: false }
++                : item),
++            },
++          },
++        }));
++      }
++    };
++
++    const unsubscribe = useProjectStore.subscribe((state, previous) => {
++      if (state.project === previous.project) return;
++      if (loadedProjectId && state.project.id === loadedProjectId) {
++        requestProjectMedia(state.project);
++        window.clearTimeout(dirtyTimer);
++        dirtyTimer = window.setTimeout(sendSnapshot, 350);
++      }
++    });
++    const readyTimer = window.setInterval(() => sendToScribe({ type: "SCRIBE_READY" }), 500);
++    const mediaRefreshTimer = window.setInterval(() => {
++      const current = useProjectStore.getState().project;
++      if (loadedProjectId && current.id === loadedProjectId) requestProjectMedia(current, true);
++    }, 10 * 60 * 1000);
++    window.addEventListener("message", onMessage);
++    sendToScribe({ type: "SCRIBE_READY" });
++
++    return () => {
++      active = false;
++      window.clearTimeout(dirtyTimer);
++      window.clearInterval(readyTimer);
++      window.clearInterval(mediaRefreshTimer);
++      unsubscribe();
++      window.removeEventListener("message", onMessage);
++    };
++  }, [createNewProject, navigate]);
+   // Help > "Welcome & Setup" re-opens the welcome screen even when it is skipped on startup.
+   const onboardingBandOpen = useOnboardingStore((state) => state.bandOpen === true);
+   const showWelcome =
+-    route === "templates" ||
+-    route === "recent" ||
+-    (route === "welcome" && (!skipWelcomeScreen || onboardingBandOpen));
++    !SCRIBE_EMBEDDED && (
++      route === "templates" ||
++      route === "recent" ||
++      (route === "welcome" && (!skipWelcomeScreen || onboardingBandOpen))
++    );
+   const isSharePage = route === "share" && params.shareId;
+ 
+   useEffect(() => {
+@@ -283,7 +514,7 @@ function App() {
+       </Suspense>
+       {isSharePage ? (
+         <Suspense
+-          fallback={<LoadingSpinner message="Loading shared video..." />}
++          fallback={<LoadingSpinner message={loadingMessage("Ouverture de la vidéo partagée…", "Loading shared video...")} />}
+         >
+           <SharePage shareId={params.shareId!} />
+         </Suspense>
+@@ -293,14 +524,14 @@ function App() {
+         <LoadingSpinner
+           message={
+             isChecking
+-              ? "Checking for saved projects..."
++              ? loadingMessage("Vérification du projet vidéo…", "Checking for saved projects...")
+               : showDialog
+-                ? "Choose a saved project or start fresh..."
+-                : "Opening project..."
++                ? loadingMessage("Choisis un projet ou démarre un nouveau montage…", "Choose a saved project or start fresh...")
++                : loadingMessage("Ouverture du projet vidéo…", "Opening project...")
+           }
+         />
+       ) : (
+-        <Suspense fallback={<LoadingSpinner message="Loading editor..." />}>
++        <Suspense fallback={<LoadingSpinner message={loadingMessage("Chargement du montage vidéo…", "Loading editor...")} />}>
+           <EditorInterface />
+         </Suspense>
+       )}
+diff --git a/apps/web/src/components/editor/EditorActionRail.tsx b/apps/web/src/components/editor/EditorActionRail.tsx
+index 5f016af..99821dd 100644
+--- a/apps/web/src/components/editor/EditorActionRail.tsx
++++ b/apps/web/src/components/editor/EditorActionRail.tsx
+@@ -28,6 +28,7 @@ import {
+   type AssetSection,
+ } from "../../stores/editor-workspace-store";
+ import { useT } from "@openreel/i18n/react";
++import { isScribeEmbedded } from "../../scribe-embed";
+ 
+ const tools = [
+   ["media", "Media", Film],
+@@ -45,6 +46,16 @@ const tools = [
+   ["versions", "Versions", History],
+ ] as const;
+ 
++const SCRIBE_STUDENT_MODE = isScribeEmbedded();
++const studentTools = [
++  ["media", "Vos médias", Film],
++  ["text", "Texte & titres", Type],
++  ["transitions", "Transitions", PanelsTopLeft],
++  ["effects", "Effets & filtres", Pencil],
++  ["audio", "Audio & musique", Music2],
++  ["graphics", "Arrière-plans", Shapes],
++] as const;
++
+ export function EditorActionRail() {
+   const t = useT();
+   const section = useEditorWorkspaceStore((s) => s.section);
+@@ -84,14 +95,13 @@ export function EditorActionRail() {
+         className="workspace-rail"
+       >
+         <div className="workspace-rail-scroll" data-testid="workspace-rail-scroll">
+-        {railButton(
++        {!SCRIBE_STUDENT_MODE && railButton(
+           "AI Editor chat",
+           chatVisible,
+-          () =>
+-            useUIStore.getState().setPanelVisible("agentChat", !chatVisible),
++          () => useUIStore.getState().setPanelVisible("agentChat", !chatVisible),
+           <MessageSquare />,
+         )}
+-        {tools.map(([value, label, Icon]) =>
++        {(SCRIBE_STUDENT_MODE ? studentTools : tools).map(([value, label, Icon]) =>
+           railButton(
+             label,
+             !chatVisible && section === value,
+@@ -100,7 +110,7 @@ export function EditorActionRail() {
+           ),
+         )}
+         </div>
+-        {railButton(
++        {!SCRIBE_STUDENT_MODE && railButton(
+           "Project settings",
+           !chatVisible && section === "settings",
+           () => choose("settings"),
+diff --git a/apps/web/src/components/editor/Toolbar.tsx b/apps/web/src/components/editor/Toolbar.tsx
+index b05e385..e1ff4a4 100644
+--- a/apps/web/src/components/editor/Toolbar.tsx
++++ b/apps/web/src/components/editor/Toolbar.tsx
+@@ -9,7 +9,8 @@ import { WindowControls } from "../../desktop/shell/WindowControls";
+ import { Button as ShadcnButton, Input } from "@openreel/ui";
+ import { EditorHeaderIcon } from "./EditorHeaderIcon";
+ import { EditorExportControl } from "./EditorExportControl";
+-import { getQuickExportPresets, type QuickExportPresetId } from "../../services/quick-export-presets";
++import { getQuickExportPresets, type QuickExportPresetId, type QuickVideoExportSettings } from "../../services/quick-export-presets";
++import { cacheScribeMediaForExport, type ScribeExportMediaCache } from "../../services/scribe-export-media";
+ import { WorkspaceSaveStatus } from "./WorkspaceSaveStatus";
+ import { EditorMenuBar } from "./EditorMenuBar";
+ import React, { lazy, Suspense, useCallback, useState, useEffect, useMemo, useRef } from "react";
+@@ -36,6 +37,7 @@ import { toast } from "../../stores/notification-store";
+ import { useAnalytics, AnalyticsEvents } from "../../hooks/useAnalytics";
+ import { useT } from "@openreel/i18n/react";
+ import { translateNow } from "@openreel/i18n/translate";
++import { isScribeEmbedded } from "../../scribe-embed";
+ 
+ // Dialogs that only open on demand stay out of the editor chunk (bundle-budgets.json).
+ // Settings (API keys, MCP, watch folders, render cache) is not a first-paint feature: its chunk loads the first time it opens.
+@@ -46,10 +48,16 @@ const CollaborationDialog = lazy(() => import("./CollaborationDialog").then((m)
+ const ExportDialog = lazy(() => import("./ExportDialog").then((m) => ({ default: m.ExportDialog })));
+ const ScreenRecorder = lazy(() => import("./ScreenRecorder").then((m) => ({ default: m.ScreenRecorder })));
+ const ProjectPackageDialog = lazy(() => import("./ProjectPackageDialog").then((m) => ({ default: m.ProjectPackageDialog })));
++const SCRIBE_STUDENT_MODE = isScribeEmbedded();
+ 
+ 
+ export const Toolbar: React.FC = () => {
+   const t = useT();
++  const [scribeExportOpen, setScribeExportOpen] = useState(false);
++  const [scribeMediaPreparation, setScribeMediaPreparation] = useState<{ percent: number; currentName: string; currentBytes: number; totalBytes: number } | null>(null);
++  const [scribeExportError, setScribeExportError] = useState("");
++  const [pendingScribeExportHeight, setPendingScribeExportHeight] = useState<480 | 720 | 1080 | null>(null);
++  const scribeExportMediaCache = useRef<ScribeExportMediaCache | null>(null);
+   const phone = usePhoneEditor();
+   const isDesktop = typeof window !== "undefined" && window.openreel?.platform === "desktop";
+   const nativePlatform = /Mac/i.test(navigator.platform) ? "darwin" : /Win/i.test(navigator.platform) ? "win32" : "linux";
+@@ -63,6 +71,7 @@ export const Toolbar: React.FC = () => {
+   const isExportDialogOpen = activeModal === "export";
+   const openExportDialog = useCallback(() => {
+     if (useUIStore.getState().exportState.isExporting) return;
++    if (SCRIBE_STUDENT_MODE) { setScribeExportOpen(true); return; }
+     if (window.openreel?.platform === "desktop") window.dispatchEvent(new CustomEvent("openreel:menu:export"));
+     else useUIStore.getState().openModal("export");
+   }, []);
+@@ -180,6 +189,114 @@ export const Toolbar: React.FC = () => {
+     }
+   }, [hasTimelineContent, isDesktop, project, exportProject.settings, showSavePicker, beginExport, runAudioExport, markComplete, track, runExport, finishExportSoon, failExport]);
+ 
++  const releaseScribeExportMedia = useCallback(async () => {
++    const cache = scribeExportMediaCache.current;
++    if (!cache) return;
++    scribeExportMediaCache.current = null;
++    const cachedIds = new Set(cache.files.keys());
++    useProjectStore.setState((current) => ({
++      project: {
++        ...current.project,
++        mediaLibrary: {
++          ...current.project.mediaLibrary,
++          items: current.project.mediaLibrary.items.map((item) => cachedIds.has(item.id)
++            ? { ...item, blob: null, fileHandle: null }
++            : item),
++        },
++      },
++    }));
++    await cache.cleanup();
++  }, []);
++
++  const runScribeQuickExport = useCallback(async (maxHeight: 480 | 720 | 1080) => {
++    if (!hasTimelineContent || useUIStore.getState().exportState.isExporting) return;
++    const source = exportProject.settings;
++    const scale = Math.min(1, maxHeight / source.height);
++    const even = (value: number) => Math.max(2, Math.floor(value / 2) * 2);
++    const settings: QuickVideoExportSettings = {
++      width: even(source.width * scale), height: even(source.height * scale),
++      frameRate: source.frameRate, format: "mp4", codec: "h264",
++      bitrate: maxHeight === 480 ? 2500 : maxHeight === 720 ? 5500 : 12000,
++      quality: maxHeight === 480 ? 72 : maxHeight === 720 ? 82 : 90,
++    };
++    try {
++      const writable = await showSavePicker(exportFilename(project.name, "mp4"), "mp4", { delivery: isDesktop ? "file" : "download" });
++      beginExport(writable);
++      await runExport(settings, "mp4", writable);
++      finishExportSoon();
++      setScribeExportOpen(false);
++    } catch (error) {
++      setScribeExportError(error instanceof Error ? error.message : String(error));
++      failExport(error);
++    } finally {
++      await releaseScribeExportMedia();
++      setScribeMediaPreparation(null);
++    }
++  }, [hasTimelineContent, exportProject.settings, project.name, showSavePicker, isDesktop, beginExport, runExport, finishExportSoon, failExport, releaseScribeExportMedia]);
++
++  const handleScribeQuickExport = useCallback(async (maxHeight: 480 | 720 | 1080) => {
++    if (!hasTimelineContent || useUIStore.getState().exportState.isExporting || scribeMediaPreparation || pendingScribeExportHeight !== null) return;
++    setScribeExportError("");
++    const usedMediaIds = new Set(exportProject.timeline.tracks.flatMap((track) => track.clips.map((clip) => clip.mediaId)));
++    const usedMedia = exportProject.mediaLibrary.items.filter((item) => usedMediaIds.has(item.id));
++    const toCache = usedMedia.filter((item) => !item.blob && item.originalUrl);
++    const unavailable = usedMedia.filter((item) => !item.blob && !item.originalUrl);
++    if (unavailable.length) {
++      setScribeExportError(`Média indisponible : ${unavailable.map((item) => item.name).slice(0, 3).join(", ")}.`);
++      return;
++    }
++    if (!toCache.length) { void runScribeQuickExport(maxHeight); return; }
++    if (scribeExportMediaCache.current) {
++      setScribeExportError("Un transfert média est déjà en cours.");
++      return;
++    }
++
++    const totalBytes = toCache.reduce((sum, item) => sum + (item.metadata.fileSize || 0), 0);
++    setScribeMediaPreparation({ percent: 0, currentName: toCache[0].name, currentBytes: 0, totalBytes });
++    try {
++      const cache = await cacheScribeMediaForExport(toCache.map((item) => ({
++        id: item.id,
++        name: item.name,
++        url: item.originalUrl!,
++        size: item.metadata.fileSize,
++      })), (progress) => {
++        setScribeMediaPreparation({
++          percent: progress.totalBytes > 0 ? Math.min(100, Math.floor(progress.doneBytes / progress.totalBytes * 100)) : 0,
++          currentName: progress.currentName,
++          currentBytes: progress.currentBytes,
++          totalBytes: progress.totalBytes,
++        });
++      });
++      scribeExportMediaCache.current = cache;
++      useProjectStore.setState((current) => ({
++        project: {
++          ...current.project,
++          mediaLibrary: {
++            ...current.project.mediaLibrary,
++            items: current.project.mediaLibrary.items.map((item) => cache.files.has(item.id)
++              ? { ...item, blob: cache.files.get(item.id)!, fileHandle: null, isPlaceholder: false }
++              : item),
++          },
++        },
++      }));
++      setPendingScribeExportHeight(maxHeight);
++    } catch (error) {
++      setScribeExportError(error instanceof Error ? error.message : String(error));
++      setScribeMediaPreparation(null);
++    }
++  }, [hasTimelineContent, scribeMediaPreparation, pendingScribeExportHeight, exportProject.timeline.tracks, exportProject.mediaLibrary.items, runScribeQuickExport]);
++
++  useEffect(() => {
++    if (pendingScribeExportHeight === null || !scribeExportMediaCache.current) return;
++    const ready = [...scribeExportMediaCache.current.files].every(([id, file]) =>
++      project.mediaLibrary.items.some((item) => item.id === id && item.blob === file),
++    );
++    if (!ready) return;
++    const height = pendingScribeExportHeight;
++    setPendingScribeExportHeight(null);
++    void runScribeQuickExport(height);
++  }, [pendingScribeExportHeight, project, runScribeQuickExport]);
++
+   const handleCustomExport = useCallback(
+     async (settings: VideoExportSettings, delivery: ExportDeliveryMode = window.openreel?.platform === "desktop" ? "file" : "download") => {
+       closeModal();
+@@ -290,7 +407,7 @@ export const Toolbar: React.FC = () => {
+   );
+ 
+   return (
+-    <header className={`${phone ? "mobile-editor-header" : "workspace-topbar flex items-center border-b border-border"} shrink-0 z-30 relative ${isDesktop ? `workspace-native-${nativePlatform}` : ""}`} style={isDesktop ? { WebkitAppRegion: "drag" } as React.CSSProperties : undefined}>
++    <header data-scribe-student={SCRIBE_STUDENT_MODE ? "true" : undefined} className={`${phone ? "mobile-editor-header" : "workspace-topbar flex items-center border-b border-border"} shrink-0 z-30 relative ${isDesktop ? `workspace-native-${nativePlatform}` : ""}`} style={isDesktop ? { WebkitAppRegion: "drag" } as React.CSSProperties : undefined}>
+       {aiConnectionLatched && (
+         <Suspense fallback={null}>
+           <AIConnectionDialog />
+@@ -304,10 +421,10 @@ export const Toolbar: React.FC = () => {
+         exportControl={isDesktop ? <span className="mobile-native-export"><DesktopExportButton compact /></span> : <EditorExportControl
+           state={exportState} disabled={false} compact onOpen={openExportDialog} onCancel={handleCancelExport} onDismissError={resetError} />}
+         menu={<EditorMenuBar onExport={openExportDialog} onQuickExport={handleQuickExport} onCompress={() => setIsCompressOpen(true)}/>}
+-      /> : <><ProjectSwitcher trigger={<ShadcnButton variant="ghost" className="workspace-brand p-0 h-auto" aria-label={t("Project menu")}>
++      /> : <>{SCRIBE_STUDENT_MODE ? <div className="workspace-brand workspace-brand-scribe"><img src={`${import.meta.env.BASE_URL}icons/editor-reel.svg`} alt="" />Scribe vidéo</div> : <ProjectSwitcher trigger={<ShadcnButton variant="ghost" className="workspace-brand p-0 h-auto" aria-label={t("Project menu")}>
+         <img src={`${import.meta.env.BASE_URL}icons/editor-reel.svg`} alt="" />OpenReel
+-      </ShadcnButton>} />
+-      <EditorMenuBar onExport={openExportDialog} onQuickExport={handleQuickExport} onCompress={() => setIsCompressOpen(true)} />
++      </ShadcnButton>} />}
++      {!SCRIBE_STUDENT_MODE && <EditorMenuBar onExport={openExportDialog} onQuickExport={handleQuickExport} onCompress={() => setIsCompressOpen(true)} />}
+       <div className="workspace-project">
+         <Input aria-label={t("Project name")} value={projectNameDraft} onChange={(e) => setProjectNameDraft(e.target.value)}
+           onBlur={commitProjectName}
+@@ -316,20 +433,21 @@ export const Toolbar: React.FC = () => {
+         <WorkspaceSaveStatus />
+       </div>
+       <div className="workspace-actions">
+-        <div role="group" aria-label={t("Editing mode")} className="workspace-mode">
++        {!SCRIBE_STUDENT_MODE && <div role="group" aria-label={t("Editing mode")} className="workspace-mode">
+           <ShadcnButton variant="ghost" aria-pressed={!aiMode} onClick={() => useUIStore.getState().setPanelVisible("agentChat", false)}>{t("Manual")}</ShadcnButton>
+           <ShadcnButton variant="ghost" aria-pressed={aiMode} onClick={() => { const c = useAIConnectionStore.getState(); if (!c.model.trim() || (!c.apiKey && c.provider !== "compatible")) useEditorWorkspaceStore.getState().setAIConnectionOpen(true); else useUIStore.getState().setPanelVisible("agentChat", true); }}><EditorHeaderIcon kind="ai" /> {t("AI assist")}</ShadcnButton>
+-        </div>
++        </div>}
+         <div className="workspace-history">
+           <ShadcnButton variant="ghost" size="icon" aria-label={t("Undo")} onClick={() => void useProjectStore.getState().undo()}><EditorHeaderIcon kind="undo" /></ShadcnButton>
+           <ShadcnButton variant="ghost" size="icon" aria-label={t("Redo")} onClick={() => void useProjectStore.getState().redo()}><EditorHeaderIcon kind="redo" /></ShadcnButton>
+         </div>
+-        <ExportQueueButton className="workspace-queue h-7 w-7 text-fg-2" />
+-        <CollaboratorAvatars compact />
+-        <ShadcnButton variant="ghost" className="workspace-collab" data-testid="collab-button" data-connection={collabConnection} aria-label={t("Collaborate")} title={t("Edit this project with other people")} onClick={openCollabDialog}>
++        {!SCRIBE_STUDENT_MODE && <ExportQueueButton className="workspace-queue h-7 w-7 text-fg-2" />}
++        {!SCRIBE_STUDENT_MODE && <CollaboratorAvatars compact />}
++        {!SCRIBE_STUDENT_MODE && <ShadcnButton variant="ghost" className="workspace-collab" data-testid="collab-button" data-connection={collabConnection} aria-label={t("Collaborate")} title={t("Edit this project with other people")} onClick={openCollabDialog}>
+           {collabConnection === "off" ? t("Collaborate") : collabConnection === "live" ? t("Live") : collabConnection === "offline" ? t("Offline") : t("Joining…")}
+-        </ShadcnButton>
+-        <ShadcnButton variant="secondary" className="workspace-share" title={t("Back up or package this project")} aria-label={t("Project backup")} onClick={() => setIsShareOpen(true)}>{t("Backup")}</ShadcnButton>
++        </ShadcnButton>}
++        {!SCRIBE_STUDENT_MODE && <ShadcnButton variant="secondary" className="workspace-share" title={t("Back up or package this project")} aria-label={t("Project backup")} onClick={() => setIsShareOpen(true)}>{t("Backup")}</ShadcnButton>}
++        {SCRIBE_STUDENT_MODE && <ShadcnButton variant="secondary" className="workspace-record" onClick={() => useUIStore.getState().openModal("recorder")}>{t("Enregistrer écran")}</ShadcnButton>}
+         {/* Export */}
+         {isDesktop ? <DesktopExportButton /> : <EditorExportControl
+           state={exportState} disabled={false} onOpen={openExportDialog}
+@@ -364,6 +482,43 @@ export const Toolbar: React.FC = () => {
+       />
+       </Suspense>
+ 
++      {SCRIBE_STUDENT_MODE && scribeExportOpen && (
++        <div className="scribe-video-export-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !scribeMediaPreparation && pendingScribeExportHeight === null) setScribeExportOpen(false); }}>
++          <section className="scribe-video-export-dialog" role="dialog" aria-modal="true" aria-labelledby="scribe-video-export-title">
++            <div className="scribe-video-export-heading">
++              <span className="scribe-video-export-kicker">SCRIBE · MONTAGE</span>
++              <h2 id="scribe-video-export-title">Exporter la vidéo</h2>
++              <p>Choisis une qualité MP4. L’export respecte le format de ton projet.</p>
++            </div>
++            <div className="scribe-video-export-options">
++              {([
++                [480, "480p", "Brouillon léger", "Rapide à partager"],
++                [720, "720p", "HD", "Bon équilibre qualité / poids"],
++                [1080, "1080p", "Full HD", "Meilleure qualité"],
++              ] as const).map(([height, title, detail, note]) => (
++                <ShadcnButton key={height} variant="outline" disabled={!hasTimelineContent || exportState.isExporting || !!scribeMediaPreparation || pendingScribeExportHeight !== null}
++                  className="scribe-video-export-option" onClick={() => { void handleScribeQuickExport(height); }}>
++                  <strong>{title}</strong><span>{detail}</span><small>{note}</small>
++                </ShadcnButton>
++              ))}
++            </div>
++            {scribeMediaPreparation && <div className="scribe-video-export-preparation" role="status">
++              <div><span>Préparation locale · {scribeMediaPreparation.percent}%</span><strong>{scribeMediaPreparation.currentName}</strong></div>
++              <div className="scribe-video-export-progress-track"><i style={{ width: `${scribeMediaPreparation.percent}%` }} /></div>
++              <small>{Math.round(scribeMediaPreparation.currentBytes / 1024 / 1024)} Mio reçus pour ce média · {Math.round(scribeMediaPreparation.totalBytes / 1024 / 1024)} Mio au total. Le transfert reste sur ce poste.</small>
++            </div>}
++            {pendingScribeExportHeight !== null && <p className="scribe-video-export-progress" role="status">Préparation de la timeline pour l’export…</p>}
++            {exportState.isExporting && <p className="scribe-video-export-progress" role="status">Export MP4 vers le dossier Scribe · {Math.round(exportState.progress)} %</p>}
++            {scribeExportError && <p className="scribe-video-export-error" role="alert">{scribeExportError}</p>}
++            {!hasTimelineContent && <p className="scribe-video-export-progress">Ajoute d’abord un média ou un titre sur la timeline.</p>}
++            <div className="scribe-video-export-footer">
++              <ShadcnButton variant="ghost" disabled={!!scribeMediaPreparation || pendingScribeExportHeight !== null} onClick={() => setScribeExportOpen(false)}>Fermer</ShadcnButton>
++              <ShadcnButton variant="ghost" disabled={!!scribeMediaPreparation || pendingScribeExportHeight !== null} onClick={() => { setScribeExportOpen(false); useUIStore.getState().openModal("export"); }}>Options avancées</ShadcnButton>
++            </div>
++          </section>
++        </div>
++      )}
++
+       <ExportQueuePanel />
+ 
+       <Suspense fallback={null}>
+diff --git a/apps/web/src/components/editor/WorkspaceGraphicsPanel.tsx b/apps/web/src/components/editor/WorkspaceGraphicsPanel.tsx
+index 25a5b66..67a2a87 100644
+--- a/apps/web/src/components/editor/WorkspaceGraphicsPanel.tsx
++++ b/apps/web/src/components/editor/WorkspaceGraphicsPanel.tsx
+@@ -30,9 +30,11 @@ import { useTextFontEdit } from "./inspector/useTextFontEdit";
+ import { ensureFontFamily } from "../../services/project-fonts";
+ import { useT } from "@openreel/i18n/react";
+ import { translateNow } from "@openreel/i18n/translate";
++import { isScribeEmbedded } from "../../scribe-embed";
+ 
+ /** The overlay templates offered here, in order: each is a real editing template, drawn on the card by its own recipe. */
+ export const OVERLAY_TEMPLATE_IDS = ["overlay-progress-bar", "cinema-letterbox", "overlay-follow-callout", "cinema-light-frame"] as const;
++const SCRIBE_STUDENT_MODE = isScribeEmbedded();
+ const builtInFonts = Object.values(FONT_CATEGORIES).flat();
+ const DEFAULT_BRAND_COLORS = ["#34D399", "#111318", "#FFFFFF", "#8A8F98"] as const;
+ 
+@@ -91,7 +93,7 @@ export function WorkspaceGraphicsPanel({
+   generatingBackground: string | null;
+ }) {
+   const t = useT();
+-  const [tab, setTab] = useState("shapes");
++  const [tab, setTab] = useState(() => SCRIBE_STUDENT_MODE ? "backgrounds" : "shapes");
+   const [category, setCategory] = useState("all");
+   const [colors, setColors] = useState<string[]>(() => {
+     const fallback = [...DEFAULT_BRAND_COLORS];
+@@ -224,6 +226,24 @@ export function WorkspaceGraphicsPanel({
+     if (!state.applyEditingTemplate(id, target.id))
+       toast.error(translateNow("Could not add overlay"), translateNow("Try selecting a different clip."));
+   };
++  const backgroundGallery = <>
++    <h3>{t("BACKGROUNDS")}</h3>
++    <p className="workspace-background-help">{t("Choose a background and it will be added to your timeline.")}</p>
++    <div className="workspace-chips mb-2">
++      {["all", "solid", "gradient", "mesh", "pattern"].map((value) => (
++        <Button key={value} variant="ghost" aria-pressed={category === value} onClick={() => setCategory(value)}>
++          {t(value[0].toUpperCase() + value.slice(1))}
++        </Button>
++      ))}
++    </div>
++    <div className="workspace-background-grid">
++      {backgrounds.filter((preset) => category === "all" || preset.category === category).map((preset) => (
++        <Button key={preset.id} variant="outline" title={preset.name} aria-label={preset.name}
++          disabled={generatingBackground !== null} onClick={() => onImportBackground(preset)}
++          style={{ background: preset.thumbnail }} />
++      ))}
++    </div>
++  </>;
+   return (
+     <div className="workspace-graphics-panel flex flex-col min-h-0 h-full">
+       <WorkspaceTabs
+@@ -231,6 +251,7 @@ export function WorkspaceGraphicsPanel({
+         value={tab}
+         onChange={setTab}
+         options={[
++          { value: "backgrounds", label: "Backgrounds" },
+           { value: "templates", label: "Templates" },
+           { value: "shapes", label: "Shapes" },
+           { value: "overlays", label: "Overlays" },
+@@ -243,7 +264,9 @@ export function WorkspaceGraphicsPanel({
+         className="flex-1 min-h-0"
+       >
+         <div className="px-2.5 py-3">
+-          {tab === "stickers" ? (
++          {tab === "backgrounds" ? (
++            <section className="workspace-backgrounds-student">{backgroundGallery}</section>
++          ) : tab === "stickers" ? (
+             <Suspense fallback={null}>
+               <StickerPickerPanel />
+             </Suspense>
+@@ -386,36 +409,7 @@ export function WorkspaceGraphicsPanel({
+                       </Button>
+                     ))}
+                   </div>
+-                  <h3>BACKGROUNDS</h3>
+-                  <div className="workspace-chips mb-2">
+-                    {["all", "solid", "gradient", "mesh", "pattern"].map((v) => (
+-                      <Button
+-                        key={v}
+-                        variant="ghost"
+-                        aria-pressed={category === v}
+-                        onClick={() => setCategory(v)}
+-                      >
+-                        {v[0].toUpperCase() + v.slice(1)}
+-                      </Button>
+-                    ))}
+-                  </div>
+-                  <div className="workspace-background-grid">
+-                    {backgrounds
+-                      .filter(
+-                        (p) => category === "all" || p.category === category,
+-                      )
+-                      .map((preset) => (
+-                        <Button
+-                          key={preset.id}
+-                          variant="outline"
+-                          title={preset.name}
+-                          aria-label={preset.name}
+-                          disabled={generatingBackground !== null}
+-                          onClick={() => onImportBackground(preset)}
+-                          style={{ background: preset.thumbnail }}
+-                        />
+-                      ))}
+-                  </div>
++                  {backgroundGallery}
+                 </CollapsibleContent>
+               </Collapsible>
+               <Button
+diff --git a/apps/web/src/components/editor/WorkspaceTextPanel.tsx b/apps/web/src/components/editor/WorkspaceTextPanel.tsx
+index 1754247..d8a4df4 100644
+--- a/apps/web/src/components/editor/WorkspaceTextPanel.tsx
++++ b/apps/web/src/components/editor/WorkspaceTextPanel.tsx
+@@ -10,7 +10,7 @@ import {
+ } from "@openreel/ui";
+ import { BookmarkPlus, Trash2 } from "lucide-react";
+ import { toast } from "../../stores/notification-store";
+-import type { TextStyle } from "@openreel/core";
++import type { TextAnimation, TextStyle } from "@openreel/core";
+ import { useProjectStore } from "../../stores/project-store";
+ import { useTimelineStore } from "../../stores/timeline-store";
+ import { useUIStore } from "../../stores/ui-store";
+@@ -34,10 +34,34 @@ import {
+ } from "../../services/lower-third-presets";
+ import { useT } from "@openreel/i18n/react";
+ import { translateNow } from "@openreel/i18n/translate";
++import { isScribeEmbedded } from "../../scribe-embed";
+ 
+ const TranscriptPanel = lazy(() => import("./TranscriptPanel").then((m) => ({ default: m.TranscriptPanel })));
+ 
+-type TitlePreset = { name: string; text: string; style: Partial<TextStyle> };
++type TitlePreset = { name: string; text: string; style: Partial<TextStyle>; animation?: TextAnimation };
++const SCRIBE_STUDENT_MODE = isScribeEmbedded();
++const scribeAnimatedTitles: TitlePreset[] = [
++  {
++    name: "Machine à écrire", text: "Une histoire commence", style: { fontSize: 64, fontWeight: 800, color: "#ffffff", strokeWidth: 0 },
++    animation: { preset: "typewriter", params: { easing: "linear" }, inDuration: 1.1, outDuration: 0.3, unit: "character", stagger: 0.025, out: { preset: "fade", params: { easing: "ease-in" }, unit: "word", stagger: 0 } },
++  },
++  {
++    name: "Rebond", text: "À toi de jouer !", style: { fontSize: 74, fontWeight: 800, color: "#d8ff75", strokeWidth: 0 },
++    animation: { preset: "bounce", params: { easing: "easeOutBounce", bounceHeight: 34, bounceCount: 2 }, inDuration: 0.8, outDuration: 0.35, unit: "word", stagger: 0.1, out: { preset: "fade", params: { easing: "ease-in" }, unit: "word", stagger: 0 } },
++  },
++  {
++    name: "Bandeau infos", text: "INFO DU JOUR", style: { fontSize: 46, fontWeight: 800, color: "#ffffff", backgroundColor: "#e84444", strokeWidth: 0, textAlign: "left" },
++    animation: { preset: "slide-left", params: { easing: "easeOutCubic", slideDistance: 0.45 }, inDuration: 0.55, outDuration: 0.3, unit: "line", stagger: 0, out: { preset: "slide-right", params: { easing: "easeInCubic", slideDistance: 0.35 }, unit: "line", stagger: 0 } },
++  },
++  {
++    name: "Glissement latéral", text: "Un nouveau chapitre", style: { fontSize: 62, fontWeight: 700, color: "#a9d1ff", strokeWidth: 0 },
++    animation: { preset: "slide-right", params: { easing: "easeOutCubic", slideDistance: 0.5 }, inDuration: 0.7, outDuration: 0.35, unit: "word", stagger: 0.08, out: { preset: "fade", params: { easing: "ease-in" }, unit: "word", stagger: 0 } },
++  },
++  {
++    name: "Sous-titres animés", text: "Chaque mot prend sa place", style: { fontSize: 54, fontWeight: 700, color: "#fff3b0", strokeWidth: 0 },
++    animation: { preset: "word-by-word", params: { easing: "easeOutCubic", wordDelay: 0.1 }, inDuration: 0.85, outDuration: 0.3, unit: "word", stagger: 0.1, out: { preset: "fade", params: { easing: "ease-in" }, unit: "word", stagger: 0 } },
++  },
++];
+ const referenceTitles: TitlePreset[] = [
+   {
+     name: "Bold Title",
+@@ -109,19 +133,25 @@ export function WorkspaceTextPanel({
+   const selectedText = useProjectStore((s) => selectedTextId ? s.project.textClips?.find(
+     (clip) => clip.id === selectedTextId,
+   ) : undefined);
++  const allTitles: TitlePreset[] = [...referenceTitles, ...presets];
++  const visibleTitles = SCRIBE_STUDENT_MODE
++    ? (showAll ? [...scribeAnimatedTitles, ...allTitles] : scribeAnimatedTitles)
++    : (showAll ? allTitles : referenceTitles);
+   const readCaptionSummary = useMemo(() => createCaptionSourceSummarySelector(selected), [selected]);
+   const captionSummary = useProjectStore((s) => readCaptionSummary(s.project));
+-  const add = async (text: string, style: Partial<TextStyle>) => {
++  const add = async (text: string, style: Partial<TextStyle>, animation?: TextAnimation) => {
+     const time = useTimelineStore.getState().playheadPosition;
+     const created = await insertTimelineOverlay(time, 5, (trackId) =>
+       useProjectStore.getState().createTextClip(trackId, time, text, 5, style),
+     );
+-    if (created)
++    if (created) {
++      if (animation) useProjectStore.getState().updateTextAnimation(created.id, animation);
+       useUIStore.getState().select({
+         type: "text-clip",
+         id: created.id,
+         trackId: created.trackId,
+       });
++    }
+   };
+   const addLowerThirdPreset = async (presetId: LowerThirdPresetId) => {
+     setAddingLowerThird(true);
+@@ -183,18 +213,16 @@ export function WorkspaceTextPanel({
+                 </Button>
+               </div>
+               <div className="workspace-title-grid">
+-                {(showAll
+-                  ? [...referenceTitles, ...presets]
+-                  : referenceTitles
+-                ).map((preset) => (
++                {visibleTitles.map((preset) => (
+                   <Button
+                     key={preset.name}
+                     aria-label={preset.name}
+                     aria-pressed={selectedText?.text === preset.text}
+                     variant="outline"
+                     onClick={() => {
+-                      void add(preset.text, preset.style);
++                      void add(preset.text, preset.style, preset.animation);
+                     }}
++                    data-scribe-animation={preset.animation?.preset}
+                     className={`workspace-title-preset preset-${preset.name.toLowerCase().replaceAll(" ", "-")}`}
+                   >
+                     <TitlePresetCard preset={preset} />
+@@ -271,7 +299,7 @@ const TitlePresetCard = ({ preset }: { preset: TitlePreset }) => {
+     () => [{ text: preset.text, style: preset.style, x: 0.5, y: 0.5 }],
+     [preset],
+   );
+-  return <TextPresetPreview lines={lines} />;
++  return <TextPresetPreview lines={lines} className={`workspace-preset-canvas scribe-title-preview scribe-title-preview-${preset.animation?.preset ?? "static"}`} />;
+ };
+ 
+ const LowerThirdCard = ({ preset }: { preset: (typeof LOWER_THIRD_PRESETS)[number] }) => {
+diff --git a/apps/web/src/components/editor/reference-workspace.css b/apps/web/src/components/editor/reference-workspace.css
+index ee87285..03eaa92 100644
+--- a/apps/web/src/components/editor/reference-workspace.css
++++ b/apps/web/src/components/editor/reference-workspace.css
+@@ -188,6 +188,13 @@
+   width: 22px;
+   height: 22px;
+ }
++[data-scribe-student="true"].workspace-topbar { gap: 16px; padding-left: 18px; }
++.workspace-brand-scribe { color: var(--accent); font-size: 13px; white-space: nowrap; }
++[data-scribe-student="true"] .workspace-project { justify-content: flex-start; }
++[data-scribe-student="true"] .workspace-actions { gap: 7px; }
++[data-scribe-student="true"] .workspace-history { gap: 4px; padding-left: 8px; }
++[data-scribe-student="true"] .workspace-history::before { display: none; }
++[data-scribe-student="true"] .workspace-record { border-color: var(--border-strong); color: var(--fg); }
+ .workspace-menu {
+   display: flex;
+   align-items: center;
+@@ -1867,6 +1874,42 @@ button.workspace-track-badge:hover {
+   border-width: 2px;
+   box-shadow: none;
+ }
++.workspace-title-preset[data-scribe-animation="typewriter"]:hover .workspace-preset-canvas { animation: scribe-title-typewriter 1.15s steps(8, end) infinite alternate; }
++.workspace-title-preset[data-scribe-animation="bounce"]:hover .workspace-preset-canvas { animation: scribe-title-bounce .8s ease-in-out infinite alternate; }
++.workspace-title-preset[data-scribe-animation="slide-left"]:hover .workspace-preset-canvas { animation: scribe-title-slide-left .9s ease-in-out infinite alternate; }
++.workspace-title-preset[data-scribe-animation="slide-right"]:hover .workspace-preset-canvas { animation: scribe-title-slide-right .9s ease-in-out infinite alternate; }
++.workspace-title-preset[data-scribe-animation="word-by-word"]:hover .workspace-preset-canvas { animation: scribe-title-word-pop 1s ease-in-out infinite alternate; }
++@keyframes scribe-title-typewriter { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
++@keyframes scribe-title-bounce { from { transform: translateY(8px) scale(.96); } to { transform: translateY(-4px) scale(1.02); } }
++@keyframes scribe-title-slide-left { from { transform: translateX(10%); opacity: .45; } to { transform: translateX(0); opacity: 1; } }
++@keyframes scribe-title-slide-right { from { transform: translateX(-10%); opacity: .45; } to { transform: translateX(0); opacity: 1; } }
++@keyframes scribe-title-word-pop { from { transform: scale(.96); filter: brightness(.8); } to { transform: scale(1.03); filter: brightness(1.2); } }
++@media (prefers-reduced-motion: reduce) {
++  .workspace-title-preset[data-scribe-animation]:hover .workspace-preset-canvas { animation: none; }
++}
++.workspace-background-help { margin: 0 0 10px; color: var(--fg-muted, #8b919c); font-size: 11px; line-height: 1.5; }
++.workspace-backgrounds-student { padding: 4px 2px 12px; }
++.scribe-video-export-backdrop { position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; padding: 24px; background: rgba(3, 7, 12, .72); backdrop-filter: blur(8px); }
++.scribe-video-export-dialog { width: min(620px, 100%); padding: 26px; border: 1px solid var(--border-strong, #343a46); border-radius: 18px; background: linear-gradient(145deg, #1d2430, #151a22); box-shadow: 0 28px 90px rgba(0,0,0,.5); color: var(--fg, #f4f6fb); }
++.scribe-video-export-kicker { color: #82aaff; font: 700 10px/1.2 Inter, system-ui, sans-serif; letter-spacing: .16em; }
++.scribe-video-export-heading h2 { margin: 8px 0 4px; font-size: 24px; font-weight: 750; letter-spacing: -.03em; }
++.scribe-video-export-heading p { margin: 0; color: var(--fg-muted, #9aa4b2); font-size: 13px; }
++.scribe-video-export-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 24px 0 14px; }
++.scribe-video-export-option { display: flex; min-height: 118px; flex-direction: column; align-items: flex-start; justify-content: center; gap: 5px; border: 1px solid var(--border-strong, #343a46); border-radius: 12px; padding: 16px; text-align: left; background: rgba(255,255,255,.025); }
++.scribe-video-export-option:hover:not(:disabled) { border-color: #6b9cff; background: rgba(90,139,255,.12); }
++.scribe-video-export-option strong { color: #fff; font-size: 21px; }
++.scribe-video-export-option span { color: #a9c5ff; font-size: 13px; font-weight: 650; }
++.scribe-video-export-option small { color: var(--fg-muted, #9aa4b2); font-size: 11px; }
++.scribe-video-export-progress { margin: 4px 0 12px; color: #91d6b1; font-size: 12px; }
++.scribe-video-export-preparation { display: grid; gap: 7px; margin: 15px 0; color: #b7c9e8; font-size: 12px; }
++.scribe-video-export-preparation > div:first-child { display: flex; justify-content: space-between; gap: 12px; }
++.scribe-video-export-preparation strong { overflow: hidden; color: #f3f6fc; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
++.scribe-video-export-preparation small { color: var(--fg-muted, #9aa4b2); font-size: 10px; }
++.scribe-video-export-progress-track { height: 7px; overflow: hidden; border-radius: 999px; background: #10151d; }
++.scribe-video-export-progress-track i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #4984ff, #63d5b3); transition: width .18s ease; }
++.scribe-video-export-error { margin: 10px 0; border: 1px solid rgba(255,111,125,.3); border-radius: 8px; padding: 10px 12px; color: #ff9aa4; background: rgba(180,35,55,.1); font-size: 12px; }
++.scribe-video-export-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border, #2a2e36); }
++@media (max-width: 560px) { .scribe-video-export-options { grid-template-columns: 1fr; } .scribe-video-export-option { min-height: 84px; } }
+ .workspace-title-preset.preset-golden-hour {
+   font-weight: 800;
+   letter-spacing: -0.02em;
+diff --git a/apps/web/src/hooks/useKeyboardShortcuts.ts b/apps/web/src/hooks/useKeyboardShortcuts.ts
+index 4ac6b91..e8c3ee7 100644
+--- a/apps/web/src/hooks/useKeyboardShortcuts.ts
++++ b/apps/web/src/hooks/useKeyboardShortcuts.ts
+@@ -562,6 +562,7 @@ export function useKeyboardShortcuts() {
+       ["tools.clearAllMarkers", () => { void clearAllMarkers(); }],
+     ];
+     const unsubscribes = handlers.map(([action, handler]) => keyboardShortcuts.registerHandler(action, handler));
++    if (new URLSearchParams(window.location.search).get("embedded") === "true" || import.meta.env.VITE_SCRIBE_EMBEDDED === "1") keyboardShortcuts.applyPreset("scribe-student");
+     keyboardShortcuts.startListening();
+     return () => {
+       window.removeEventListener("keyup", onKeyUp);
+diff --git a/apps/web/src/i18n/init.ts b/apps/web/src/i18n/init.ts
+index 987a0cf..4dbb74c 100644
+--- a/apps/web/src/i18n/init.ts
++++ b/apps/web/src/i18n/init.ts
+@@ -1,4 +1,5 @@
+ import { initLanguage, languageStore } from "@openreel/i18n";
++import { isScribeEmbedded } from "../scribe-embed";
+ 
+ /** Mirror the renderer's choice to the Electron native menu. No-op in the browser. */
+ export function pushLanguageToDesktop(): void {
+@@ -13,8 +14,9 @@ export function pushLanguageToDesktop(): void {
+ }
+ 
+ export function initWebI18n(): void {
++  if (isScribeEmbedded()) document.documentElement.lang = "fr";
+   initLanguage({
+-    forcedLocale: import.meta.env.VITE_OPENREEL_E2E === "1" ? "en" : undefined,
++    forcedLocale: import.meta.env.VITE_OPENREEL_E2E === "1" ? "en" : isScribeEmbedded() ? "fr" : undefined,
+   });
+   if (import.meta.env.VITE_OPENREEL_E2E === "1") {
+     (window as unknown as { __openreelI18n?: typeof languageStore }).__openreelI18n = languageStore;
+diff --git a/apps/web/src/scribe-embed.ts b/apps/web/src/scribe-embed.ts
+new file mode 100644
+index 0000000..ff62239
+--- /dev/null
++++ b/apps/web/src/scribe-embed.ts
+@@ -0,0 +1,4 @@
++/** Runtime embed detection survives static builds even when the build flag is absent. */
++export const isScribeEmbedded = (): boolean =>
++  import.meta.env.VITE_SCRIBE_EMBEDDED === "1" ||
++  (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("embedded") === "true");
+diff --git a/apps/web/src/services/export-runner.ts b/apps/web/src/services/export-runner.ts
+index f932160..8e69e4b 100644
+--- a/apps/web/src/services/export-runner.ts
++++ b/apps/web/src/services/export-runner.ts
+@@ -13,6 +13,7 @@ import {
+   type Project,
+ } from "@openreel/core";
+ import { translateNow } from "@openreel/i18n/translate";
++import { isScribeEmbedded } from "../scribe-embed";
+ 
+ export interface ExportRunnerState {
+   isExporting: boolean;
+@@ -35,6 +36,7 @@ const MIME_BY_EXT: Record<string, string> = {
+   ac3: "audio/ac3",
+   ec3: "audio/eac3",
+ };
++const SCRIBE_EMBEDDED = isScribeEmbedded();
+ 
+ export function mimeForExt(ext: string): string {
+   return MIME_BY_EXT[ext] ?? "application/octet-stream";
+@@ -262,9 +264,76 @@ async function createOpfsDownloadWritable(
+   } as unknown as FileSystemWritableFileStream;
+ }
+ 
++/** Stream an embedded Scribe export to OPFS, then let the host upload it in chunks. */
++async function createScribeOpfsExportWritable(
++  filename: string,
++  mime: string,
++): Promise<FileSystemWritableFileStream | null> {
++  if (!SCRIBE_EMBEDDED || window.parent === window) return null;
++  const root = await getOpfsRoot();
++  if (!root) return null;
++  const now = Date.now();
++  await sweepStaleOpfsTemps(root, now);
++  const tmpName = `${OPFS_TMP_PREFIX}${now}-scribe-${Math.random().toString(36).slice(2)}.tmp`;
++  let fileHandle: OpfsWriteHandle;
++  let writable: FileSystemWritableFileStream;
++  try {
++    fileHandle = (await root.getFileHandle(tmpName, { create: true })) as OpfsWriteHandle;
++    if (typeof fileHandle.createWritable !== "function") {
++      await root.removeEntry(tmpName).catch(() => undefined);
++      return null;
++    }
++    writable = await fileHandle.createWritable({ keepExistingData: false });
++  } catch (error) {
++    await root.removeEntry(tmpName).catch(() => undefined);
++    console.warn("[scribe-export] OPFS unavailable; using a bounded memory fallback", error);
++    return null;
++  }
++
++  return {
++    async seek(position: number) { await writable.seek(position); },
++    async write(data: unknown) { await writable.write(data as Parameters<typeof writable.write>[0]); },
++    async truncate(size: number) { await writable.truncate(size); },
++    async close() {
++      await writable.close();
++      try {
++        const file = await fileHandle.getFile();
++        if (!file.size) throw new Error("L’export a produit un fichier vide.");
++        await sendScribeExport(new File([file], filename, { type: mime, lastModified: Date.now() }));
++      } finally {
++        await root.removeEntry(tmpName).catch(() => undefined);
++      }
++    },
++    async abort() {
++      await writable.abort().catch(() => undefined);
++      await root.removeEntry(tmpName).catch(() => undefined);
++    },
++  } as unknown as FileSystemWritableFileStream;
++}
++
++function sendScribeExport(file: File): Promise<void> {
++  if (!SCRIBE_EMBEDDED || window.parent === window) return Promise.reject(new Error("Le pont d’export Scribe est indisponible."));
++  const requestId = `export-${Date.now()}-${Math.random().toString(36).slice(2)}`;
++  return new Promise((resolve, reject) => {
++    const cleanup = () => {
++      window.clearTimeout(timeout);
++      window.removeEventListener("message", onMessage);
++    };
++    const timeout = window.setTimeout(() => { cleanup(); reject(new Error("Le transfert vers Scribe n’a pas répondu.")); }, 6 * 60 * 60 * 1000);
++    const onMessage = (event: MessageEvent<{ type?: string; requestId?: string; message?: string }>) => {
++      if (event.source !== window.parent || event.origin !== window.location.origin || event.data?.requestId !== requestId) return;
++      if (event.data.type === "SCRIBE_EXPORT_SAVED") { cleanup(); resolve(); }
++      if (event.data.type === "SCRIBE_EXPORT_ERROR") { cleanup(); reject(new Error(event.data.message || "Scribe n’a pas pu enregistrer l’export.")); }
++    };
++    window.addEventListener("message", onMessage);
++    window.parent.postMessage({ type: "SCRIBE_EXPORT", requestId, name: file.name, size: file.size, blob: file }, window.location.origin);
++  });
++}
++
+ function createBufferedDownloadWritable(
+   filename: string,
+   mime: string,
++  scribeDelivery = false,
+ ): FileSystemWritableFileStream {
+   let buffer = new Uint8Array(1024 * 1024);
+   let length = 0;
+@@ -305,7 +374,9 @@ function createBufferedDownloadWritable(
+     async close() {
+       checkOpen();
+       if (!length) throw new Error("Export produced an empty file");
+-      triggerAnchorDownload(new Blob([buffer.slice(0, length)], { type: mime }), filename);
++      const output = new Blob([buffer.subarray(0, length)], { type: mime });
++      if (scribeDelivery) await sendScribeExport(new File([output], filename, { type: mime, lastModified: Date.now() }));
++      else triggerAnchorDownload(output, filename);
+       finished = true;
+       buffer = new Uint8Array(0);
+     },
+@@ -333,6 +404,9 @@ export async function createDownloadWritable(
+   options?: { delivery?: ExportDeliveryMode },
+ ): Promise<FileSystemWritableFileStream> {
+   const ext = filename.split(".").pop() || "mp4";
++  if (SCRIBE_EMBEDDED && window.parent !== window && ext === "mp4") {
++    return (await createScribeOpfsExportWritable(filename, mime)) ?? createBufferedDownloadWritable(filename, mime, true);
++  }
+   if (options?.delivery === "download") return createFallbackWritable(filename, mime);
+ 
+   if (typeof window.openreel?.fs?.showSaveDialog === "function") {
+diff --git a/apps/web/src/services/keyboard-shortcuts.ts b/apps/web/src/services/keyboard-shortcuts.ts
+index e53765d..9c1652f 100644
+--- a/apps/web/src/services/keyboard-shortcuts.ts
++++ b/apps/web/src/services/keyboard-shortcuts.ts
+@@ -1111,6 +1111,29 @@ const PRESETS: ShortcutPreset[] = [
+     description: "Default OpenReel shortcuts",
+     shortcuts: {},
+   },
++  {
++    id: "scribe-student",
++    name: "Scribe / Clipchamp",
++    description: "Simple Windows shortcuts for the Scribe student editor",
++    shortcuts: {
++      "playback.playPause": "space",
++      "playback.frameBack": "arrowleft",
++      "playback.frameForward": "arrowright",
++      "playback.goToStart": "home",
++      "playback.goToEnd": "end",
++      "editing.split": "s",
++      "editing.delete": "delete",
++      "editing.undo": "ctrl+z",
++      "editing.redo": "ctrl+y",
++      "editing.duplicate": "ctrl+d",
++      "editing.copy": "ctrl+c",
++      "editing.paste": "ctrl+v",
++      "selection.selectAll": "ctrl+a",
++      "timeline.zoomIn": "ctrl+=",
++      "timeline.zoomOut": "ctrl+-",
++      "timeline.fitTimeline": "ctrl+0",
++    },
++  },
+   {
+     id: "capcut",
+     name: "CapCut",
+diff --git a/apps/web/src/services/scribe-export-media.ts b/apps/web/src/services/scribe-export-media.ts
+new file mode 100644
+index 0000000..4f957e9
+--- /dev/null
++++ b/apps/web/src/services/scribe-export-media.ts
+@@ -0,0 +1,74 @@
++export type ScribeRemoteMedia = { id: string; name: string; url: string; size?: number };
++
++export type ScribeExportMediaCache = {
++  files: Map<string, File>;
++  cleanup: () => Promise<void>;
++};
++
++/** Copy only timeline-used remote assets to OPFS with bounded memory. */
++export async function cacheScribeMediaForExport(
++  sources: readonly ScribeRemoteMedia[],
++  onProgress: (progress: { doneBytes: number; totalBytes: number; currentName: string; currentBytes: number }) => void,
++): Promise<ScribeExportMediaCache> {
++  const storage = navigator.storage as StorageManager & { getDirectory?: () => Promise<FileSystemDirectoryHandle> };
++  if (typeof storage?.getDirectory !== "function") {
++    throw new Error("Le stockage local en flux (OPFS) n’est pas disponible dans cette fenêtre. Réessaie dans la version bureau à jour.");
++  }
++  const root = await storage.getDirectory();
++  const knownTotal = sources.reduce((sum, source) => sum + (Number.isFinite(source.size) ? Number(source.size) : 0), 0);
++  const files = new Map<string, File>();
++  const temporaryNames: string[] = [];
++  let doneBytes = 0;
++  let lastProgressAt = 0;
++  const cleanup = async () => {
++    await Promise.all(temporaryNames.map((name) => root.removeEntry(name).catch(() => undefined)));
++    temporaryNames.length = 0;
++  };
++
++  try {
++    for (const [index, source] of sources.entries()) {
++      const response = await fetch(source.url, { cache: "no-store" });
++      if (!response.ok) throw new Error(`Téléchargement de ${source.name} impossible (HTTP ${response.status}).`);
++      if (!response.body) throw new Error(`Le navigateur ne permet pas le transfert en flux de ${source.name}.`);
++      const contentLength = Number(response.headers.get("content-length"));
++      const sourceSize = Number.isFinite(source.size) && Number(source.size) > 0
++        ? Number(source.size)
++        : Number.isFinite(contentLength) ? contentLength : 0;
++      const filename = `.scribe-export-cache-${Date.now()}-${index}-${crypto.randomUUID()}.tmp`;
++      temporaryNames.push(filename);
++      const handle = await root.getFileHandle(filename, { create: true });
++      const writable = await handle.createWritable({ keepExistingData: false });
++      const reader = response.body.getReader();
++      let currentBytes = 0;
++      try {
++        for (;;) {
++          const { value, done } = await reader.read();
++          if (done) break;
++          if (!value) continue;
++          await writable.write(value);
++          currentBytes += value.byteLength;
++          const now = Date.now();
++          if (now - lastProgressAt >= 180) {
++            lastProgressAt = now;
++            onProgress({ doneBytes, totalBytes: knownTotal, currentName: source.name, currentBytes });
++          }
++        }
++        await writable.close();
++      } catch (error) {
++        await writable.abort().catch(() => undefined);
++        throw error;
++      } finally {
++        reader.releaseLock();
++      }
++      const file = await handle.getFile();
++      if (!file.size) throw new Error(`Le média ${source.name} est vide.`);
++      files.set(source.id, new File([file], source.name, { type: file.type || "application/octet-stream", lastModified: Date.now() }));
++      doneBytes += sourceSize || currentBytes;
++      onProgress({ doneBytes, totalBytes: knownTotal || doneBytes, currentName: source.name, currentBytes });
++    }
++    return { files, cleanup };
++  } catch (error) {
++    await cleanup();
++    throw error;
++  }
++}
+diff --git a/apps/web/src/services/service-worker.ts b/apps/web/src/services/service-worker.ts
+index 51d6ba5..5632ca7 100644
+--- a/apps/web/src/services/service-worker.ts
++++ b/apps/web/src/services/service-worker.ts
+@@ -1,5 +1,7 @@
+ /// <reference types="vite/client" />
+ 
++import { isScribeEmbedded } from "../scribe-embed";
++
+ interface ServiceWorkerStatus {
+   supported: boolean;
+   registered: boolean;
+@@ -298,6 +300,9 @@ const serviceWorkerManager = new ServiceWorkerManager();
+  * Register service worker on app startup
+  */
+ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
++  // Scribe ships this editor inside its own local/web client bundle. Its root-scoped
++  // worker would otherwise take control of the Scribe site and API.
++  if (isScribeEmbedded()) return null;
+   if (typeof window !== "undefined" && window.openreel?.platform === "desktop") {
+     return null;
+   }
+diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
+index 5141dd5..efe5248 100644
+--- a/apps/web/vite.config.ts
++++ b/apps/web/vite.config.ts
+@@ -41,7 +41,8 @@ function desktopHtmlPlugin() {
+ }
+ 
+ export default defineConfig({
+-  base: isDesktop ? "./" : "/",
++  // Relative asset URLs let Scribe bundle this editor inside GitHub Pages and Tauri.
++  base: isDesktop ? "./" : process.env.VITE_SCRIBE_BASE || "/",
+   plugins: [react(), desktopHtmlPlugin(), stripFfmpegPlugin(isDesktop), pruneFontsPlugin(isDesktop), desktopPreloadPlugin(isDesktop), ortRuntimePlugin()],
+   assetsInclude: ["**/*.wasm"],
+   resolve: {
+diff --git a/packages/core/src/types/project.ts b/packages/core/src/types/project.ts
+index 15464f4..98317cd 100644
+--- a/packages/core/src/types/project.ts
++++ b/packages/core/src/types/project.ts
+@@ -300,6 +300,10 @@ export interface MediaItem {
+   readonly filmstripThumbnails?: FilmstripThumbnail[];
+   readonly isPlaceholder?: boolean;
+   readonly originalUrl?: string;
++  /** Scribe-managed media path. The file bytes live in Scribe storage, not in the project JSON. */
++  readonly scribeFile?: string;
++  /** Existing Scribe media linked into this project without copying its bytes. */
++  readonly scribeReference?: { readonly scope: "me" | "shared"; readonly path: string };
+   /** File hint stored in JSON for cross-session/cross-machine asset matching */
+   /**
+    * Desktop: this file is decoded by the native (ffmpeg) path because WebCodecs cannot read its codec

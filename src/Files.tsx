@@ -14,6 +14,7 @@ import { useConfirm, usePrompt } from "./confirm-dialog";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
+type CreateFormat = "word" | "video";
 
 const safeName = (name: string) => name.trim().replace(/[\\/]/g, "-").replace(/^\.+/, "").replace(/[<>:"|?*]/g, "-");
 const prettyName = (name: string) => docTitle(name);
@@ -37,6 +38,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const [drag, setDrag] = useState(false);
   const [query, setQuery] = useState("");
   const [createKind, setCreateKind] = useState<CreateKind>(null);
+  const [createFormat, setCreateFormat] = useState<CreateFormat>("word");
   const [createName, setCreateName] = useState("");
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   // Modale de confirmation in-app (remplace window.confirm, déc. 2026) et
@@ -379,9 +381,11 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   const create = async () => {
     const name = safeName(createName);
     if (!name) { setErr("Choisis un nom valide."); return; }
-    const path = createKind === "folder" ? join(dir, name) : join(dir, `${name}.docx`);
+    const extension = createFormat === "video" ? ".videoscribe" : ".docx";
+    const path = createKind === "folder" ? join(dir, name) : join(dir, `${name}${extension}`);
     await run(async () => {
       if (createKind === "folder") await A.mkdir({ scope, path });
+      else if (createFormat === "video") await A.write({ scope, path }, JSON.stringify({ schemaVersion: 1, editor: "openreel", project: null }));
       else await A.write({ scope, path }, await wordDocumentToDocx(await createBlankWordDocument()));
       setCreateKind(null); setCreateName("");
       onOpen({ loc: { scope, path }, name: path.split("/").pop()!, canWrite });
@@ -459,7 +463,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
           {canWrite && <button disabled={confirming || uploading} onClick={() => { setCreateKind("folder"); setCreateName(""); }}><FolderPlus size={16} /> Nouveau dossier</button>}
           {canWrite && <button disabled={confirming || uploading} onClick={() => void chooseFolder()}>{uploading ? <LoaderCircle className="spin" size={16} /> : <Folder size={16} />} Importer un dossier</button>}
           {canWrite && <button disabled={confirming || uploading} onClick={() => void chooseFiles()}>{uploading ? <LoaderCircle className="spin" size={16} /> : <Upload size={16} />} Importer</button>}
-          {canWrite && <button className="primary" onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={17} /> Créer</button>}
+          {canWrite && <button className="primary" onClick={() => { setCreateFormat("word"); setCreateKind("document"); setCreateName(""); }}><Plus size={17} /> Créer</button>}
           <input ref={input} type="file" multiple hidden onChange={(e) => { if (e.target.files) { setResumeNeedsReselect(false); void upload(e.target.files).then(() => { e.target.value = ""; }); } }} />
           <input ref={folderInput} type="file" multiple hidden onChange={(e) => { if (e.target.files) { setResumeNeedsReselect(false); void upload(e.target.files).then(() => { e.target.value = ""; }); } }} />
         </div>
@@ -510,15 +514,16 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
             </div>
           </div>;
         })}
-        {!filtered.length && <div className="empty-files"><div className="empty-illustration"><Folder size={30} /></div><b>{query ? "Aucun résultat" : "Ce dossier est encore vide"}</b><p>{query ? "Essaie un autre nom de fichier." : canWrite ? "Ajoute des fichiers ou crée un document pour commencer." : "Les éléments ajoutés au tronc commun apparaîtront ici."}</p>{canWrite && !query && <div><button onClick={() => { setCreateKind("document"); setCreateName(""); }}><Plus size={16} /> Créer un document</button><button onClick={() => void chooseFiles()}><Upload size={16} /> Importer des fichiers</button><button onClick={() => void chooseFolder()}><Folder size={16} /> Importer un dossier</button></div>}</div>}
+        {!filtered.length && <div className="empty-files"><div className="empty-illustration"><Folder size={30} /></div><b>{query ? "Aucun résultat" : "Ce dossier est encore vide"}</b><p>{query ? "Essaie un autre nom de fichier." : canWrite ? "Ajoute des fichiers ou crée un document pour commencer." : "Les éléments ajoutés au tronc commun apparaîtront ici."}</p>{canWrite && !query && <div><button onClick={() => { setCreateFormat("word"); setCreateKind("document"); setCreateName(""); }}><Plus size={16} /> Créer un document</button><button onClick={() => void chooseFiles()}><Upload size={16} /> Importer des fichiers</button><button onClick={() => void chooseFolder()}><Folder size={16} /> Importer un dossier</button></div>}</div>}
       </div>
       {!canWrite && scope === "shared" && <p className="workspace-footnote">Cet emplacement est en lecture seule. L’enseignant peut ouvrir l’écriture sur des dossiers précis.</p>}
       {sharing && <ShareDialog path={sharing} onClose={() => setSharing(null)} />}
       {createKind && <div className="modal" onClick={() => setCreateKind(null)}><div className="box create-box" onClick={(e) => e.stopPropagation()}>
-        <div className="create-modal-heading"><div className="create-modal-icon">{createKind === "folder" ? <FolderPlus size={21} /> : <Plus size={21} />}</div><div><h2>{createKind === "folder" ? "Créer un dossier" : "Nouveau document"}</h2><p>{createKind === "folder" ? "Range tes fichiers dans un dossier." : "Le document sera ouvert dans WordScribe."}</p></div><button aria-label="Fermer" onClick={() => setCreateKind(null)}><X size={17} /></button></div>
-        <label className="create-name-label">Nom<input autoFocus value={createName} placeholder={createKind === "folder" ? "Ex. recherches" : "Ex. Article sur le climat"} onChange={(e) => setCreateName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void create(); }} /></label>
+        <div className="create-modal-heading"><div className="create-modal-icon">{createKind === "folder" ? <FolderPlus size={21} /> : <Plus size={21} />}</div><div><h2>{createKind === "folder" ? "Créer un dossier" : "Nouveau contenu"}</h2><p>{createKind === "folder" ? "Range tes fichiers dans un dossier." : "Choisis le format adapté à ton travail."}</p></div><button aria-label="Fermer" onClick={() => setCreateKind(null)}><X size={17} /></button></div>
+        <label className="create-name-label">Nom<input autoFocus value={createName} placeholder={createKind === "folder" ? "Ex. recherches" : createFormat === "video" ? "Ex. reportage" : "Ex. Article sur le climat"} onChange={(e) => setCreateName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void create(); }} /></label>
         {createKind === "document" && <div className="doc-type-options">
-          <div className="doc-type-option selected"><span className="type-option-icon text"><FileText size={22} /></span><span><b>Document WordScribe</b><small>DOCX importable · enregistrement automatique · historique et corrections</small></span><span className="type-radio" /></div>
+          <button type="button" className={`doc-type-option ${createFormat === "word" ? "selected" : ""}`} aria-pressed={createFormat === "word"} onClick={() => setCreateFormat("word")}><span className="type-option-icon text"><FileText size={22} /></span><span><b>Document WordScribe</b><small>DOCX · sauvegarde et historique</small></span><span className="type-radio" /></button>
+          <button type="button" className={`doc-type-option ${createFormat === "video" ? "selected" : ""}`} aria-pressed={createFormat === "video"} onClick={() => setCreateFormat("video")}><span className="type-option-icon video"><Film size={22} /></span><span><b>Montage vidéo OpenReel</b><small>Vidéo, audio et images · projet .videoscribe</small></span><span className="type-radio" /></button>
         </div>}
         <div className="create-modal-actions"><button onClick={() => setCreateKind(null)}>Annuler</button><button className="primary" disabled={!createName.trim()} onClick={() => void create()}>{createKind === "folder" ? "Créer le dossier" : "Créer et ouvrir"}</button></div>
       </div></div>}

@@ -25,6 +25,7 @@ export type Open = { loc: Loc; name: string; canWrite: boolean; ownerName?: stri
 const BOOT_DELAY_MS = 120;
 
 const WordCanvasEditor = lazy(() => import("./WordCanvasEditor"));
+const VideoEditor = lazy(() => import("./VideoEditor"));
 const Admin = lazy(() => import("./Admin"));
 const Corrections = lazy(() => import("./Corrections"));
 const Files = lazy(() => import("./Files"));
@@ -228,12 +229,13 @@ export default function App() {
   const backToFiles = () => setOpen(null);
   const signOut = () => { if (me?.sheetName) rememberSheetName(me.sheetName); logout(); setMe(null); setOpen(null); };
   const wordFocus = !!open && isWordDocument(open.name);
+  const videoFocus = !!open && open.name.toLowerCase().endsWith(".videoscribe");
 
   return (
-    <div className={`${desktop ? "app desktop-app" : "app"}${wordFocus ? " app-word-focus" : ""}`}>
+    <div className={`${desktop ? "app desktop-app" : "app"}${wordFocus ? " app-word-focus" : ""}${videoFocus ? " app-video-focus" : ""}`}>
       {dialog}
       {serverStatus === "offline" && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Serveur indisponible</b><small>La connexion au serveur est coupée — les transferts en cours reprendront automatiquement au retour du réseau.</small></span></div>}
-      {!wordFocus && <header className={desktop ? "app-titlebar desktop-titlebar" : "app-titlebar"}>
+      {!wordFocus && !videoFocus && <header className={desktop ? "app-titlebar desktop-titlebar" : "app-titlebar"}>
         <b className="brand">Martinews <span>Scribe</span></b>
         <nav>{tabs.map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => go(k)}>{l}</button>)}</nav>
         <span className="grow" />
@@ -243,11 +245,13 @@ export default function App() {
         </button>
         <button onClick={signOut}>Déconnexion</button>
       </header>}
-      <main className={wordFocus ? "word-focus-main" : ""}>
+      <main className={wordFocus ? "word-focus-main" : videoFocus ? "video-focus-main" : ""}>
         <Suspense fallback={<div className="center">Chargement de Scribe…</div>}>
           {open ? (
             isWordDocument(open.name)
               ? <WordCanvasEditor key={JSON.stringify(open.loc)} me={me} open={open} onClose={backToFiles} />
+              : videoFocus
+                ? <VideoEditor key={JSON.stringify(open.loc)} open={open} onClose={backToFiles} />
               : <Viewer open={open} onClose={backToFiles} />
           ) : tab === "me" ? <Files key={resumeTarget?.scope === "me" ? `me-${resumeTarget.serial}` : "me"} initialDir={resumeTarget?.scope === "me" ? resumeTarget.dir : ""} autoResume={resumeTarget?.scope === "me" ? resumeTarget.autoResume : false} me={me} scope="me" onOpen={openFile} />
           : tab === "shared" ? <Files key={resumeTarget?.scope === "shared" ? `sh-${resumeTarget.serial}` : "sh"} initialDir={resumeTarget?.scope === "shared" ? resumeTarget.dir : ""} autoResume={resumeTarget?.scope === "shared" ? resumeTarget.autoResume : false} me={me} scope="shared" onOpen={openFile} />
@@ -258,7 +262,7 @@ export default function App() {
           : <Admin />}
         </Suspense>
       </main>
-      {tab !== "downloads" && <TransferCenter onResume={resumeTransfer} onDetails={openDownloads} />}
+      {tab !== "downloads" && !videoFocus && <TransferCenter onResume={resumeTransfer} onDetails={openDownloads} />}
     </div>
   );
 }

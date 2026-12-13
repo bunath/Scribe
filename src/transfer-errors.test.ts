@@ -1,7 +1,7 @@
 // @ts-nocheck — node:test n'a pas de types dans ce projet (@types/node absent des devDependencies) ; le fichier est vérifié par l'exécution (node --test).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { describeFileAccessError, formatSkippedNotice, isAbortError, noFileCollectedError } from "./transfer-errors";
+import { describeFileAccessError, describeHttpError, formatSkippedNotice, noFileCollectedError } from "./transfer-errors";
 
 const notFound = () => {
   const error = new Error("A requested file or directory could not be found at the time an operation was processed.");
@@ -31,12 +31,6 @@ test("refus d'accès, quota et accès expiré ont chacun leur piste d'action", (
   assert.match(describeFileAccessError(expired, "f.txt"), /expiré/);
 });
 
-test("isAbortError ne confond pas une annulation utilisateur avec un fichier mort", () => {
-  const abort = new Error("x"); abort.name = "AbortError";
-  assert.equal(isAbortError(abort), true);
-  assert.equal(isAbortError(notFound()), false);
-});
-
 test("formatSkippedNotice résume 1 puis N fichiers ignorés", () => {
   assert.equal(formatSkippedNotice([]), null);
   assert.match(formatSkippedNotice([{ path: "a.txt", reason: "r" }]) || "", /1 fichier ignoré/);
@@ -46,6 +40,23 @@ test("formatSkippedNotice résume 1 puis N fichiers ignorés", () => {
   ]) || "";
   assert.match(many, /4 fichiers ignorés/);
   assert.match(many, /et 1 autre/);
+});
+
+test("describeHttpError : messages français simples par statut, jamais le brut « Erreur N »", () => {
+  assert.match(describeHttpError(404), /Introuvable/);
+  assert.match(describeHttpError(404, "folder_not_found"), /Dossier introuvable/);
+  assert.match(describeHttpError(500), /Le serveur a eu un problème, réessaie/);
+  assert.match(describeHttpError(502), /momentanément indisponible/);
+  assert.match(describeHttpError(503), /momentanément indisponible/);
+  assert.match(describeHttpError(401), /session a expiré/);
+  assert.match(describeHttpError(401, "invalid_credentials"), /Identifiants incorrects/);
+  assert.match(describeHttpError(401, "media_ticket_expired"), /lien a expiré/);
+  assert.match(describeHttpError(403, "must_reset_password"), /nouveau mot de passe/);
+  assert.match(describeHttpError(429), /Trop de tentatives/);
+  assert.match(describeHttpError(413), /trop gros/);
+  assert.match(describeHttpError(409), /changé entre-temps/);
+  assert.doesNotMatch(describeHttpError(404), /Erreur 404/);
+  assert.doesNotMatch(describeHttpError(500), /Erreur 500|HTTP 500/);
 });
 
 test("noFileCollectedError : dossier vide, un seul fichier mort, plusieurs fichiers morts", () => {

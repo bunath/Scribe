@@ -95,6 +95,20 @@ async function makeSheet(B, sheet, studentName) {
 }
 
 
+test("santé : HEAD /api/health répond 200 sans corps (ping léger du téléchargement)", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  try {
+    // Le ping du téléchargement (déc. 2026) utilise HEAD : il ne doit
+    // télécharger aucune donnée, juste prouver que le serveur répond.
+    const head = await fetch(B + "/health", { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "", "aucun corps sur HEAD");
+    const get = await fetch(B + "/health");
+    assert.equal(get.status, 200);
+    assert.deepEqual(await get.json(), { ok: true });
+  } finally { srv.close(); }
+});
+
 test("parcours complet : espace, 1re connexion, mot de passe, fichiers, correction", async () => {
   const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
   const j = async (m, u, body, tok, raw) => {
@@ -136,9 +150,11 @@ test("parcours complet : espace, 1re connexion, mot de passe, fichiers, correcti
     const missing = await j("GET", "/size?path=inexistant", undefined, t);
     assert.equal(missing.status, 404);
     assert.equal(missing.body.error, "Dossier introuvable");
+    assert.equal(missing.body.code, "folder_not_found");
     const unknown = await j("GET", "/route-inconnue", undefined, t);
     assert.equal(unknown.status, 404);
     assert.match(unknown.body.error, /Route inconnue/);
+    assert.equal(unknown.body.code, "unknown_route");
   // Le pool est fermé une seule fois pour tout le fichier, par le hook `after` en tête
   // de fichier : le fermer ici coupait MariaDB pour tous les tests suivants
   // (« Pool is closed ») et la suite ne pouvait plus rien valider.

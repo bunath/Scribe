@@ -18,7 +18,7 @@ function markUpdateChecked() {
   try { localStorage.setItem(UPDATE_CHECK_KEY, String(Date.now())); } catch { /* stockage local indisponible */ }
 }
 
-export async function checkForUpdate(ask: (v: string) => boolean) {
+export async function checkForUpdate(ask: (v: string) => boolean | Promise<boolean>) {
   // Releases are only published for packaged builds; dev mode should not make
   // noisy requests to an updater endpoint that may not have a latest.json yet.
   if (!inTauri() || import.meta.env.DEV) return;
@@ -29,6 +29,6 @@ export async function checkForUpdate(ask: (v: string) => boolean) {
     const { invoke } = await import("@tauri-apps/api/core");
     if (!await invoke<boolean>("can_self_update")) return;
     const up = await check();
-    if (up && ask(up.version)) { await up.downloadAndInstall(); await invoke("restart_app"); }
+    if (up && await ask(up.version)) { await up.downloadAndInstall(); await invoke("restart_app"); }
   } catch (e) { console.warn("[update]", e); }
 }

@@ -86,3 +86,51 @@ test("sourcePermission : un handle mort ne fait pas échouer la vérification de
   });
   assert.equal(state, "prompt");
 });
+
+// Reprise (déc. 2026) : Chrome 122+ propose « Autoriser cette fois »
+// (session seulement) ou « Autoriser à chaque visite » (persistant).
+// Si l'utilisateur ferme la fenêtre sans choisir, requestPermission
+// renvoie "prompt" : ce n'est ni un accord ni un refus, la reprise doit
+// rester proposable au lieu de basculer vers « rechoisir la source ».
+test("sourcePermission en demande : un retour \"prompt\" reste \"prompt\", pas \"denied\"", async () => {
+  const undecided = {
+    kind: "file", name: "a.docx",
+    getFile: async () => new File(["x"], "a.docx"),
+    queryPermission: async () => "prompt",
+    requestPermission: async () => "prompt",
+  };
+  const state = await sourcePermission({ id: "4", kind: "files", name: "1 fichier", handles: [undecided] }, true);
+  assert.equal(state, "prompt");
+});
+
+// Dans Tauri, le sélecteur persistant ne doit pas être utilisé : la
+// WebView (Chromium) expose showDirectoryPicker et affiche la fenêtre
+// native de permission du navigateur — sans page de réglages du site
+// pour accorder « à chaque visite ». L'app bureau passe par le sélecteur
+// classique (<input>), avec reprise des morceaux côté serveur.
+test("dans Tauri, le sélecteur persistant est désactivé même si le navigateur l'expose", async () => {
+  const { supportsPersistentFilePicker, supportsPersistentFolderPicker } = await import("./transfer-source");
+  const previousWindow = (globalThis as unknown as { window?: unknown }).window;
+  const previousIdb = (globalThis as unknown as { indexedDB?: unknown }).indexedDB;
+  try {
+    (globalThis as unknown as { indexedDB: unknown }).indexedDB = {};
+    (globalThis as unknown as { window: unknown }).window = {
+      __TAURI_INTERNALS__: {},
+      showOpenFilePicker: async () => [],
+      showDirectoryPicker: async () => ({}),
+    };
+    assert.equal(supportsPersistentFilePicker(), false);
+    assert.equal(supportsPersistentFolderPicker(), false);
+    (globalThis as unknown as { window: unknown }).window = {
+      showOpenFilePicker: async () => [],
+      showDirectoryPicker: async () => ({}),
+    };
+    assert.equal(supportsPersistentFilePicker(), true);
+    assert.equal(supportsPersistentFolderPicker(), true);
+  } finally {
+    if (previousIdb === undefined) delete (globalThis as unknown as { indexedDB?: unknown }).indexedDB;
+    else (globalThis as unknown as { indexedDB: unknown }).indexedDB = previousIdb;
+    if (previousWindow === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+    else (globalThis as unknown as { window: unknown }).window = previousWindow;
+  }
+});

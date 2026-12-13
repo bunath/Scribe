@@ -4,6 +4,7 @@ import { WordCanvas, type EditorHandle } from "@forevka/wordcanvas";
 import { diffWords } from "diff";
 import { A, type Correction, type Me, type PresenceInfo, type PresenceUser, type ScribeErrorDetails, type Version } from "./api";
 import ShareDialog from "./ShareDialog";
+import { useConfirm, usePrompt } from "./confirm-dialog";
 import type { Open } from "./App";
 import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
 import { docxToWordDocument } from "./word-document";
@@ -104,6 +105,10 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [correction, setCorrection] = useState<Correction | null>(null);
   const [sentToTeacher, setSentToTeacher] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
+  const { confirm, dialog, confirming } = useConfirm();
+  // Modale de saisie in-app (remplace window.prompt, déc. 2026) : le
+  // bouton « Refuser » est désactivé tant qu'elle est ouverte.
+  const { prompt, dialog: promptDialog, prompting } = usePrompt();
   // Collaboration (issue #4) : verrou d'édition à bail, présence, conflit explicite.
   const baseMtime = useRef<number | null>(null);
   const holdsLock = useRef(false);
@@ -319,7 +324,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
     finally { setHistoryLoading(false); }
   };
   const restore = async () => {
-    if (selectedVersion === null || !confirm("Restaurer cette version du document ?")) return;
+    if (selectedVersion === null || !await confirm({ title: "Restaurer cette version ?", message: "Restaurer cette version du document ?", confirmLabel: "Restaurer" })) return;
     try {
       // Checkpoint the current editor state first so restoring never discards unsaved work.
       if (!await save(true)) return;
@@ -349,7 +354,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const rejectSubmission = async () => {
     try {
       if (!correctionId.current || !correction) return;
-      const comment = prompt("Motif du refus (facultatif, renvoyé à l’élève) :");
+      const comment = await prompt({ title: "Refuser cette soumission ?", message: "Motif du refus (facultatif, renvoyé à l’élève) :", initialValue: "", confirmLabel: "Refuser", allowEmpty: true, multiline: true });
       if (comment === null) return;
       await A.rejectCorrection(correctionId.current, comment);
       setCorrection({ ...correction, status: "rejected", ...(comment ? { comment } : {}) });
@@ -372,8 +377,8 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
       else setMessage((e as Error).message);
     }
   };
-  const reloadFromServer = () => {
-    if (!confirm("Recharger la dernière version du serveur ? Tes modifications non enregistrées seront perdues.")) return;
+  const reloadFromServer = async () => {
+    if (!await confirm({ title: "Recharger la dernière version ?", message: "Recharger la dernière version du serveur ? Tes modifications non enregistrées seront perdues.", confirmLabel: "Recharger" })) return;
     applyConflict(null); setLockedBy(null); setLockLost(false); holdsLock.current = false;
     skipLeave.current = true; setReloadToken((t) => t + 1);
   };
@@ -397,6 +402,8 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   };
 
   return <section className="canvas-word-editor">
+    {dialog}
+    {promptDialog}
     <div className="canvas-word-topbar">
       <button onClick={async () => { if (editable && !conflictRef.current && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
       <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant · DOCX" : editable ? "Document DOCX · WordScribe" : "Lecture seule · DOCX"}{open.ownerName ? ` · partagé par ${open.ownerName}` : ""}</small></div></div>
@@ -434,7 +441,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         {correction.status === "pending" && <button onClick={() => setShowDiff((value) => !value)}>{showDiff ? "Masquer le détail" : "Voir les changements"}</button>}
         {!corrector && me.role === "user" && correction.status === "pending" && correctionId.current && <button className="primary" onClick={async () => { try { const corrected = JSON.parse(correction.corrected); await runtime.current?.handle.setDocument(corrected); const current = runtime.current; if (!current) throw new Error("Éditeur indisponible"); if (isWordDocx(open.name)) await A.acceptCorrection(correctionId.current!, await current.editor.exportDocx()); else await A.acceptCorrection(correctionId.current!); baseline.current = JSON.stringify(current.handle.getDocument()); setCorrection({ ...correction, status: "accepted" }); setShowDiff(false); setMessage("Correction acceptée ✓"); } catch (e) { setMessage((e as Error).message); } }}>Accepter la correction</button>}
         {!corrector && me.role === "user" && correction.status === "rejected" && <button className="primary" onClick={() => void sendForCorrection()}>Renvoyer en correction</button>}
-        {corrector && (correction.status === "submitted" || correction.status === "pending") && <button onClick={() => void rejectSubmission()}>Refuser</button>}
+        {corrector && (correction.status === "submitted" || correction.status === "pending") && <button disabled={prompting} onClick={() => void rejectSubmission()}>Refuser</button>}
       </div>
     </div>}
     {showDiff && correction?.status === "pending" && <pre className="word-diff-panel">{correctionDiff}</pre>}
@@ -459,7 +466,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         </nav>
         <div className="history-compare">
           {selectedVersion === null ? <div className="history-empty-preview">Sélectionne une version pour la prévisualiser avant restauration.</div> : <>
-            <div className="history-compare-heading"><div><small>COMPARAISON</small><b>{versions.find((version) => version.at === selectedVersion)?.by || "Version sélectionnée"}</b><span>{fmtDate(selectedVersion)}</span></div>{editable && <button className="primary history-restore" onClick={() => void restore()}><History size={15} /> Restaurer cette version</button>}</div>
+            <div className="history-compare-heading"><div><small>COMPARAISON</small><b>{versions.find((version) => version.at === selectedVersion)?.by || "Version sélectionnée"}</b><span>{fmtDate(selectedVersion)}</span></div>{editable && <button className="primary history-restore" disabled={confirming} onClick={() => void restore()}><History size={15} /> Restaurer cette version</button>}</div>
             <p className="history-preview-note">Compare les deux aperçus avant de restaurer. Les ajouts sont en vert et les suppressions en rouge.</p>
             {historyError && <div className="history-preview-error">Aperçu indisponible : {historyError}</div>}
             {historyValue && historyCurrent && <div className="history-diff-card"><b>Différences textuelles</b><pre className="history-text-diff">{diffWords(documentWords(historyValue), documentWords(historyCurrent)).map((part, i) => <span key={i} className={part.added ? "diff-added" : part.removed ? "diff-removed" : ""}>{esc(part.value)}</span>)}{!documentWords(historyValue).trim() && !documentWords(historyCurrent).trim() && <span className="history-no-diff">Aucun texte détecté dans ces versions. Consulte les aperçus ci-dessous.</span>}</pre></div>}
@@ -482,7 +489,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         : "Ce document a été modifié par quelqu’un d’autre depuis son ouverture. Ton enregistrement a été refusé pour ne pas écraser ses changements."}</p>
       <p className="muted">Tes modifications sont toujours dans cet onglet. Choisis comment continuer :</p>
       <div className="collab-conflict-actions">
-        <button className="primary" onClick={() => reloadFromServer()}>Recharger la dernière version</button>
+        <button className="primary" disabled={confirming} onClick={() => void reloadFromServer()}>Recharger la dernière version</button>
         <button disabled={copyBusy} onClick={() => void saveCopy()}>{copyBusy ? "Enregistrement…" : "Enregistrer une copie dans mon espace"}</button>
         <button onClick={() => { applyConflict(null); void openHistory(true); }}>Comparer avec l’historique</button>
       </div>

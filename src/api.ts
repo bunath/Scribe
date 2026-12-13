@@ -1,3 +1,7 @@
+import { fetchWithTimeout, retryDelay, withTimeout } from "./transfer-timeout";
+import { describeHttpError, httpError } from "./transfer-errors";
+import { createMemorySink, downloadStreamed, type StreamedDownloadOptions } from "./file-download";
+
 // Client Scribe : l'adresse du serveur vient de la configuration de publication, jamais de l'écran de connexion.
 export type Me = { sheet: string; id: string; role: "admin" | "user"; name: string; sheetName: string; mustReset: boolean };
 export type Entry = { name: string; type: "file" | "dir"; size?: number; mtime: number };
@@ -17,7 +21,10 @@ export type ScribeErrorDetails = { code?: string; holder?: { userId: string; nam
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-/** Adresse de production de l'API Scribe : la même pour tout le monde, web comme Tauri. */
+/** Adresse de production de l'API Scribe : la même pour tout le monde, web comme Tauri.
+ *  Repli documenté uniquement : la source unique est public/config.js
+ *  (window.SCRIBE_CONFIG.api) ; cette constante ne sert que si la config
+ *  publique est absente (page servie sans config.js, tests). */
 const PRODUCTION_API = "https://nath.tailffd3b0.ts.net:10000/api";
 
 declare global { interface Window { SCRIBE_CONFIG?: { api: string } } }
@@ -31,7 +38,11 @@ declare global { interface Window { SCRIBE_CONFIG?: { api: string } } }
  * aucun moyen de choisir un autre serveur.
  */
 export const apiBase = () => {
-  if (import.meta.env.DEV && import.meta.env.VITE_SCRIBE_API) return import.meta.env.VITE_SCRIBE_API.replace(/\/+$/, "");
+  // `import.meta.env` n'existe que sous Vite (dev et build) : sous tsx
+  // (tests front) il est indéfini — on retombe alors sur la config
+  // publique ou l'adresse de production, comme en build.
+  const env = (import.meta as { env?: { DEV?: boolean; VITE_SCRIBE_API?: string } }).env;
+  if (env?.DEV && env.VITE_SCRIBE_API) return env.VITE_SCRIBE_API.replace(/\/+$/, "");
   return (window.SCRIBE_CONFIG?.api || PRODUCTION_API).replace(/\/+$/, "");
 };
 let token = sessionStorage.getItem("scribe_token") || localStorage.getItem("scribe_token") || "";
@@ -52,77 +63,60 @@ const qs = (l: Loc, extra: Record<string, string> = {}) =>
   new URLSearchParams({ ...(l.share ? { share: l.share, ...(l.asset ? { asset: l.asset } : {}) } : { scope: l.scope || "me", path: l.path || "" }), ...extra }).toString();
 
 async function call<T>(method: string, url: string, body?: unknown, raw?: BodyInit, timeoutMs = 15_000): Promise<T> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(apiBase() + url, {
-      method,
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(raw instanceof Blob && raw.type ? { "Content-Type": raw.type } : {}),
-      },
-      body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
-      signal: controller.signal,
-    });
-    const ct = res.headers.get("content-type") || "";
-    const payload = ct.includes("json") ? await res.json() : await res.text();
-    if (!res.ok) {
-      const error = new Error((payload as { error?: string })?.error || `Erreur ${res.status}`);
-      Object.assign(error, { scribeHttpError: true, status: res.status, details: (payload as { details?: ScribeErrorDetails })?.details });
-      throw error;
-    }
-    return payload as T;
-  } catch (error) {
-    if ((error as Error).name === "AbortError") throw new Error(`Le serveur ne répond pas après ${Math.round(timeoutMs / 1000)} secondes.`);
-    if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
-    if (!(error instanceof TypeError)) throw error;
-    throw new Error("Serveur injoignable");
-  } finally { window.clearTimeout(timeout); }
+  const res = await fetchWithTimeout(apiBase() + url, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(raw instanceof Blob && raw.type ? { "Content-Type": raw.type } : {}),
+    },
+    body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
+  }, timeoutMs);
+  const ct = res.headers.get("content-type") || "";
+  const payload = ct.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw httpError(res.status, typeof payload === "object" && payload !== null ? payload as { error?: string; code?: string; details?: unknown } : null);
+  return payload as T;
 }
 
 async function callBytes(url: string, timeoutMs = 30_000): Promise<ArrayBuffer> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(apiBase() + url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      let message = `Erreur ${res.status}`;
-      try { message = JSON.parse(text).error || message; } catch { /* réponse non JSON */ }
-      const error = new Error(message);
-      Object.assign(error, { scribeHttpError: true, status: res.status });
-      throw error;
-    }
-    return await res.arrayBuffer();
-  } catch (error) {
-    if ((error as Error).name === "AbortError") throw new Error(`Le serveur ne répond pas après ${Math.round(timeoutMs / 1000)} secondes.`);
-    if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
-    if (error instanceof TypeError) throw new Error("Serveur injoignable");
-    throw error;
-  } finally { window.clearTimeout(timeout); }
+  const res = await fetchWithTimeout(apiBase() + url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  }, timeoutMs);
+  if (!res.ok) {
+    const text = await res.text();
+    let parsed: { error?: string; code?: string; details?: unknown } | null = null;
+    try { parsed = JSON.parse(text); } catch { /* réponse non JSON */ }
+    throw httpError(res.status, parsed);
+  }
+  return await res.arrayBuffer();
 }
+
+/** Délai sans réponse du serveur pendant un envoi (morceau ou écriture directe). */
+const XHR_TIMEOUT_MS = 30_000;
 
 /** Envoi brut avec avancement réseau pour les imports de fichiers. */
 function writeWithProgress(l: Loc, data: XMLHttpRequestBodyInit, onProgress: (percent: number) => void, snap = false): Promise<void> {
   const url = `${apiBase()}/file?${qs(l, snap ? { snap: "1" } : {})}`;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    const fail = (error: Error) => { if (!settled) { settled = true; reject(error); } };
     xhr.open("PUT", url);
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    // Sans délai, une connexion calée en plein envoi attendait indéfiniment.
+    xhr.timeout = XHR_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) onProgress(Math.min(100, Math.round(event.loaded / event.total * 100)));
     };
-    xhr.onerror = () => reject(new Error("Serveur injoignable pendant l’import"));
+    xhr.onerror = () => fail(new Error("Serveur injoignable pendant l’import"));
+    xhr.ontimeout = () => fail(new Error("Le serveur ne répond plus pendant l’import ; réessaie, la reprise reprendra là où l’envoi s’était arrêté."));
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      if (settled) return;
+      if (xhr.status >= 200 && xhr.status < 300) { settled = true; resolve(); }
       else {
-        let message = `Erreur ${xhr.status}`;
-        try { message = JSON.parse(xhr.responseText).error || message; } catch { /* réponse non JSON */ }
-        reject(new Error(message));
+        let parsed: { error?: string; code?: string; details?: unknown } | null = null;
+        try { parsed = JSON.parse(xhr.responseText); } catch { /* réponse non JSON */ }
+        fail(httpError(xhr.status, parsed));
       }
     };
     xhr.send(data);
@@ -133,24 +127,30 @@ function sendChunk(id: string, offset: number, chunk: Blob, fileSize: number, ch
   const url = apiBase() + "/upload/" + encodeURIComponent(id) + "/chunk?offset=" + offset;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    const fail = (error: Error) => { if (!settled) { settled = true; reject(error); } };
     const abort = () => xhr.abort();
     xhr.open("PUT", url);
     if (token) xhr.setRequestHeader("Authorization", "Bearer " + token);
     xhr.setRequestHeader("X-Chunk-SHA256", chunkHash);
+    // Sans délai, une connexion calée en plein morceau attendait indéfiniment.
+    xhr.timeout = XHR_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && fileSize > 0) onProgress(Math.min(100, Math.round((offset + event.loaded) / fileSize * 100)));
     };
-    xhr.onerror = () => reject(new Error("Connexion interrompue; reprise de l’import…"));
-    xhr.onabort = () => reject(new Error("Import interrompu"));
+    xhr.onerror = () => fail(new Error("Connexion interrompue; reprise de l’import…"));
+    xhr.ontimeout = () => fail(new Error("Le serveur ne répond plus pendant l’envoi du morceau ; reprise de l’import…"));
+    xhr.onabort = () => fail(new Error("Import interrompu"));
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      if (settled) return;
+      if (xhr.status >= 200 && xhr.status < 300) { settled = true; resolve(); }
       else {
-        let message = "Erreur " + xhr.status;
-        try { message = JSON.parse(xhr.responseText).error || message; } catch { /* réponse non JSON */ }
-        reject(Object.assign(new Error(message), { status: xhr.status }));
+        let parsed: { error?: string; code?: string; details?: unknown } | null = null;
+        try { parsed = JSON.parse(xhr.responseText); } catch { /* réponse non JSON */ }
+        fail(httpError(xhr.status, parsed));
       }
     };
-    if (signal?.aborted) { reject(new Error("Import interrompu")); return; }
+    if (signal?.aborted) { fail(new Error("Import interrompu")); return; }
     signal?.addEventListener("abort", abort, { once: true });
     xhr.onloadend = () => signal?.removeEventListener("abort", abort);
     xhr.send(chunk);
@@ -167,7 +167,22 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
     const end = Math.min(file.size, offset + chunkSize);
     try {
       const chunk = file.slice(offset, end);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await chunk.arrayBuffer()));
+      // La lecture du morceau sur disque n'avait aucun délai : un fichier
+      // devenu illisible (déplacé, support indisponible) pouvait bloquer
+      // l'import sans erreur. Passé 30 s, le morceau est réessayé puis le
+      // fichier est compté en échec et l'import continue avec le suivant.
+      const chunkBuffer = await withTimeout(
+        chunk.arrayBuffer(),
+        30_000,
+        `La lecture du fichier « ${file.name} » prend trop de temps : il a peut-être été déplacé ou son support est indisponible.`,
+        signal,
+      );
+      const digest = new Uint8Array(await withTimeout(
+        crypto.subtle.digest("SHA-256", chunkBuffer),
+        30_000,
+        `La préparation du morceau de « ${file.name} » prend trop de temps.`,
+        signal,
+      ));
       const chunkHash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
       await sendChunk(session.id, offset, chunk, file.size, chunkHash, onProgress, signal);
       offset = end; failures = 0; onProgress(Math.floor(offset / file.size * 100));
@@ -176,7 +191,7 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
       const status = (e as Error & { status?: number }).status;
       if (status && status < 500 && status !== 408 && status !== 429) throw e;
       if (++failures > 6) throw e;
-      await new Promise((resolve) => window.setTimeout(resolve, Math.min(5000, failures * 800)));
+      await retryDelay(failures, signal);
       const current = await call<{ offset: number }>("GET", "/upload/" + encodeURIComponent(session.id));
       offset = current.offset; onProgress(Math.floor(offset / file.size * 100));
     }
@@ -185,65 +200,80 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
   onProgress(100);
 }
 
-const DOWNLOAD_CHUNK = 4 * 1024 * 1024;
+export type DownloadResumableOptions = {
+  /** Délai maximal pour la requête HEAD initiale (15 s par défaut). */
+  headTimeoutMs?: number;
+  /** Délai maximal sans aucun octet reçu, par requête et par lecture (30 s par défaut). */
+  chunkTimeoutMs?: number;
+  /** Nombre de tentatives par morceau, première tentative incluse (5 par défaut). */
+  maxAttempts?: number;
+  /**
+   * Renouvelle l'URL de téléchargement (nouveau ticket média) avant
+   * expiration et sur 401 : sans elle, un ticket expiré en cours de route
+   * arrête le téléchargement avec une erreur claire.
+   */
+  refreshUrl?: () => Promise<string>;
+  /**
+   * Coupure serveur (déc. 2026) : ping léger et compte à rebours, comme
+   * pour le flux disque (voir StreamedDownloadOptions dans
+   * file-download.ts). `healthUrl` est fournie par downloadResumable.
+   */
+  pingServer?: StreamedDownloadOptions["pingServer"];
+  serverPingIntervalMs?: StreamedDownloadOptions["serverPingIntervalMs"];
+  serverPingCountdownMs?: StreamedDownloadOptions["serverPingCountdownMs"];
+  onServerUnreachable?: StreamedDownloadOptions["onServerUnreachable"];
+  onServerBack?: StreamedDownloadOptions["onServerBack"];
+};
 
 /**
  * Téléchargement reprenable par morceaux (en-tête Range, issue #3 « export reprise »).
  * Le serveur sert GET /file via sendFile, qui gère Range. Chaque morceau est
- * re-demandé jusqu'à 4 fois en cas de coupure, puis le téléchargement reprend
- * au dernier morceau validé au lieu de repartir de zéro. Si le serveur ne
- * gère pas Range (réponse 200 au lieu de 206), le corps reçu vaut pour tout
- * le fichier. Si la taille est inconnue, on retombe sur un téléchargement
- * simple en une fois.
+ * re-demandé en cas de coupure, puis le téléchargement reprend au dernier
+ * morceau validé au lieu de repartir de zéro. Si le serveur ne gère pas Range
+ * (réponse 200 au lieu de 206) sur le premier morceau, le corps reçu vaut
+ * pour tout le fichier. Si la taille est inconnue, on retombe sur un
+ * téléchargement simple en une fois.
+ *
+ * Bornes de temps (déc. 2026) : avant, ni le HEAD initial, ni chaque requête
+ * de morceau, ni la lecture du corps n'avaient de délai — une requête qui ne
+ * répondait jamais ou un corps qui ne délivrait plus rien bloquait le
+ * téléchargement indéfiniment, sans erreur et sans possibilité d'annuler.
+ * Désormais, chaque étape est bornée par un délai d'inactivité : passé ce
+ * délai sans octet reçu, le morceau est réessayé, puis le téléchargement
+ * échoue avec un message français clair au lieu de rester bloqué.
+ *
+ * Mémoire (déc. 2026) : cette fonction accumule le fichier en mémoire avant
+ * de rendre un Blob — elle reste adaptée aux fichiers ordinaires, mais pas
+ * aux très gros volumes. Pour 110 Go, utiliser `downloadStreamed`
+ * (file-download.ts) avec un puits sur disque (File System Access API).
  */
-export async function downloadResumable(url: string, onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<Blob> {
-  const failIfAborted = () => { if (signal?.aborted) throw new Error("Téléchargement interrompu"); };
-  const fetchOnce = (init: RequestInit) => fetch(url, { ...init, signal });
-  let size: number | null = null;
-  try {
-    const head = await fetchOnce({ method: "HEAD" });
-    if (head.ok) {
-      const length = Number(head.headers.get("content-length"));
-      if (Number.isSafeInteger(length) && length >= 0) size = length;
-    }
-  } catch { /* taille inconnue : on tente quand même le téléchargement simple */ }
-  failIfAborted();
-  if (size === null || size === 0) {
-    const res = await fetchOnce({});
-    if (!res.ok) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
-    onProgress?.(100);
-    return await res.blob();
-  }
-  const parts: BlobPart[] = [];
-  let offset = 0;
-  while (offset < size) {
-    failIfAborted();
-    const end = Math.min(size, offset + DOWNLOAD_CHUNK);
-    let attempt = 0;
-    for (;;) {
-      try {
-        const res = await fetchOnce({ headers: { Range: `bytes=${offset}-${end - 1}` } });
-        if (res.status === 200 && offset === 0) {
-          // Le serveur ignore Range : le corps est le fichier entier.
-          onProgress?.(100);
-          return await res.blob();
-        }
-        if (res.status === 416) throw new Error("Le serveur ne peut pas reprendre ce téléchargement. Réessaie depuis le début.");
-        if (!res.ok || res.status !== 206) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
-        const chunk = await res.arrayBuffer();
-        if (chunk.byteLength !== end - offset) throw new Error("Morceau incomplet reçu du serveur");
-        parts.push(chunk);
-        offset = end;
-        onProgress?.(Math.floor(offset / size * 100));
-        break;
-      } catch (e) {
-        failIfAborted();
-        if (++attempt > 4) throw e;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, attempt * 800)));
-      }
-    }
-  }
-  return new Blob(parts);
+export async function downloadResumable(
+  url: string,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal,
+  options: DownloadResumableOptions = {},
+): Promise<Blob> {
+  const sink = createMemorySink();
+  await downloadStreamed(url, sink, {
+    ...options,
+    signal,
+    // Coupure serveur (déc. 2026, voir server-ping.ts) : comme pour le
+    // flux disque, on attend le retour du serveur par ping léger au lieu
+    // de brûler les tentatives de morceau — mais seulement si l'appelant
+    // a branché l'attente (callbacks ou ping injecté) : sans interface
+    // pour afficher « nouvelle tentative dans X s », un HEAD qui ne
+    // répond jamais doit rester une erreur bornée, pas une attente sans
+    // fin. Le Viewer branche les deux chemins (flux disque et repli).
+    ...(options.pingServer || options.onServerUnreachable || options.onServerBack
+      || options.serverPingIntervalMs !== undefined || options.serverPingCountdownMs !== undefined
+      ? { healthUrl: `${apiBase()}/health` }
+      : {}),
+    onProgress: (progress) => {
+      if (progress.percent !== null) onProgress?.(progress.percent);
+    },
+  });
+  onProgress?.(100);
+  return sink.toBlob();
 }
 
 export const A = {
@@ -255,13 +285,13 @@ export const A = {
     const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${apiBase()}/health`, { cache: "no-store", signal: controller.signal });
-      if (!response.ok) throw new Error(`Le serveur répond avec l’erreur HTTP ${response.status}.`);
+      if (!response.ok) throw Object.assign(new Error(describeHttpError(response.status)), { scribeHttpError: true });
       const result = await response.json() as { ok?: boolean };
-      if (result.ok !== true) throw new Error("Le serveur Scribe est indisponible.");
+      if (result.ok !== true) throw Object.assign(new Error("Le serveur Scribe est indisponible."), { scribeHttpError: true });
       return result;
     } catch (error) {
       if ((error as Error).name === "AbortError") throw new Error("Le serveur ne répond pas après 4 secondes.");
-      if (/^Le serveur répond|^Le serveur Scribe/.test((error as Error).message)) throw error;
+      if ((error as { scribeHttpError?: boolean }).scribeHttpError) throw error;
       throw new Error("Serveur injoignable. Vérifie la connexion puis réessaie.");
     } finally {
       window.clearTimeout(timeout);

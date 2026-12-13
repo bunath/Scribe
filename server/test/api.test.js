@@ -20,7 +20,7 @@ after(async () => { await pool.end(); });
 // Identifiants uniques par exécution : la suite peut tourner plusieurs fois sur la même base
 // sans collision sur les feuilles (ni faux échec, ni blocage en sortie).
 const RUN = Date.now().toString(36);
-const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_E = `E${RUN}`, SHEET_F = `F${RUN}`, SHEET_G = `G${RUN}`, SHEET_H = `H${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`;
+const SHEET_A = `A${RUN}`, SHEET_B = `B${RUN}`, SHEET_C = `C${RUN}`, SHEET_D = `D${RUN}`, SHEET_E = `E${RUN}`, SHEET_F = `F${RUN}`, SHEET_G = `G${RUN}`, SHEET_H = `H${RUN}`, SHEET_COLLAB = `COLLAB${RUN}`, SHEET_VIDEO = `V${RUN}`;
 
 // --- DOCX minimal (ZIP stocké, construit à la main : pas de dépendance zip) ---
 const CRC_TABLE = (() => {
@@ -531,5 +531,53 @@ test("suppression d'un dossier retire les soumissions qu'il contient", async () 
     assert.equal(deleted.body.withdrawnShares, 1);
     assert.equal((await j("GET", "/shares", undefined, at)).body.incoming.length, 0);
     assert.equal((await j("GET", "/file?path=dossier/devoir.docx", undefined, t)).status, 404);
+  } finally { srv.close(); }
+});
+
+test("partage vidéo : l'invité lit le projet, ses assets et ses références liées", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  const j = async (m, u, body, tok, raw) => {
+    const r = await fetch(B + u, { method: m, headers: { ...(tok ? { authorization: `Bearer ${tok}` } : {}), ...(body ? { "content-type": "application/json" } : {}) }, body: raw ?? (body ? JSON.stringify(body) : undefined) });
+    return { status: r.status, body: await r.text().then((t) => { try { return JSON.parse(t); } catch { return t; } }) };
+  };
+  try {
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_VIDEO, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
+    const [lea, hugo] = ws.users;
+    const login = async (user, code) => {
+      const first = (await j("POST", "/login", { sheet: SHEET_VIDEO, user: user.user, secret: code })).body;
+      await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
+      return (await j("POST", "/login", { sheet: SHEET_VIDEO, user: user.user, secret: "nouveaumdp1" })).body.token;
+    };
+    const tLea = await login(lea, lea.code), tHugo = await login(hugo, hugo.code);
+    const tProf = (await j("POST", "/login", { sheet: SHEET_VIDEO, user: "prof", secret: "12345678" })).body.token;
+
+    // Léa : un média lié depuis « Mes dossiers », un asset du projet, et le projet qui les référence.
+    assert.equal((await j("PUT", "/file?path=clip.mp4", undefined, tLea, "FAKE-MP4")).status, 200);
+    assert.equal((await j("PUT", "/file?path=montage.videoscribe.assets/a-clip.mp4", undefined, tLea, "FAKE-ASSET")).status, 200);
+    const project = JSON.stringify({ schemaVersion: 1, editor: "openreel", project: { id: "proj1", mediaLibrary: { items: [
+      { id: "m1", name: "clip.mp4", scribeReference: { scope: "me", path: "clip.mp4" } },
+      { id: "m2", name: "a-clip.mp4", scribeFile: "a-clip.mp4" },
+    ] } } });
+    assert.equal((await j("PUT", "/file?path=montage.videoscribe", undefined, tLea, project)).status, 200);
+
+    // Partage du projet avec Hugo (lecture seule : la vidéo n'est pas collaborative).
+    assert.equal((await j("POST", "/shares", { path: "montage.videoscribe", withUsers: [hugo.user], mode: "view" }, tLea)).status, 200);
+    const sid = (await j("GET", "/shares", undefined, tLea)).body.outgoing[0].id;
+
+    // Hugo lit le projet, son asset (route share + asset, déjà existante)…
+    assert.equal((await j("GET", `/file-info?share=${sid}&asset=a-clip.mp4`, undefined, tHugo)).status, 200);
+    // …et le média lié (nouvelle route share + ref).
+    assert.equal((await j("GET", `/file-info?share=${sid}&ref=clip.mp4`, undefined, tHugo)).status, 200);
+    const ticket = (await j("POST", `/media-ticket?share=${sid}&ref=clip.mp4`, {}, tHugo)).body.ticket;
+    assert.ok(typeof ticket === "string" && ticket.length > 0);
+    const r = await fetch(`${B}/file?share=${sid}&ref=clip.mp4&ticket=${ticket}`);
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), "FAKE-MP4");
+
+    // Garde-fous : un fichier non référencé par le projet reste inaccessible…
+    assert.equal((await j("GET", `/file-info?share=${sid}&ref=secret.mp4`, undefined, tHugo)).status, 403);
+    assert.equal((await j("GET", `/file-info?share=${sid}&ref=../clip.mp4`, undefined, tHugo)).status, 400);
+    // …et quelqu'un qui n'est pas invité n'accède à rien, même enseignant.
+    assert.equal((await j("GET", `/file-info?share=${sid}&ref=clip.mp4`, undefined, tProf)).status, 403);
   } finally { srv.close(); }
 });

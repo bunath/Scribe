@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { A } from "./api";
-import { isWordDocument } from "./util";
+import { isVideoProject, isWordDocument } from "./util";
 
 export default function ShareDialog({ path, onClose }: { path: string; onClose: () => void }) {
   const [users, setUsers] = useState<{ id: string; name: string }[]>([]);
@@ -18,6 +18,7 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
   const [saving, setSaving] = useState(false);
   const canEdit = isWordDocument(path);
   const canCorrect = isWordDocument(path);
+  const isVideo = isVideoProject(path);
 
   const loadUsers = useCallback(async () => {
     setUsersLoading(true); setUsersError("");
@@ -39,7 +40,7 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
   return (
     <div className="modal" onClick={onClose}>
       <div className="box" onClick={(e) => e.stopPropagation()}>
-        <h3>Partager « {path.split("/").pop()?.replace(/\.(?:doc\.html|word\.json|docx|sheet\.json|slides\.json|canvas\.json|video\.json)$/i, "")} »</h3>
+        <h3>Partager « {path.split("/").pop()?.replace(/\.(?:doc\.html|word\.json|docx|sheet\.json|slides\.json|canvas\.json|video\.json|videoscribe)$/i, "")} »</h3>
         <p className="muted">Avec les personnes de ta feuille d’appel uniquement.</p>
         {usersLoading ? <div className="shared-loading"><LoaderCircle className="spin" size={17} /> Chargement des camarades…</div>
           : usersError ? <p className="err">{usersError} <button onClick={() => void loadUsers()}>Réessayer</button></p>
@@ -55,6 +56,7 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
             <option value="view">Lecture seule</option><option value="edit">Peuvent modifier</option></select></label>}
         {canEdit && mode === "edit" && <p className="muted">En écriture, une seule personne modifie à la fois : les autres voient qui est en train d’écrire, et un enregistrement ne peut pas écraser le travail de quelqu’un d’autre.</p>}
         {!canEdit && <p className="muted">Les fichiers partagés sont accessibles en lecture et au téléchargement.</p>}
+        {isVideo && <p className="muted">Le dossier d'assets du projet et les fichiers liés depuis Scribe seront aussi accessibles aux personnes invitées. Le montage reste consultable seulement : seul le propriétaire peut le modifier.</p>}
         {canCorrect && <div className="correction-send-box"><div><b>À faire corriger ?</b><small>Envoie directement ce document à l’enseignant. Il le retrouvera dans l’onglet Corrections.</small></div><label className="check"><input type="checkbox" checked={teacher} onChange={(e) => setTeacher(e.target.checked)} /> Envoyer à l’enseignant pour correction</label></div>}
         {err && <p className="err">{err}</p>}
         <div className="row"><button onClick={onClose}>Annuler</button><button className="primary" disabled={usersLoading || !!usersError || saving} onClick={save}>{saving ? <><LoaderCircle className="spin" size={15} /> Enregistrement…</> : "Enregistrer"}</button></div>

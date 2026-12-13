@@ -14,6 +14,7 @@ import {
   acquireLock, checkSave, createCollabStore, docKey,
   heartbeatLock, leavePresence, listPresence, liveLock, pruneExpired, touchPresence,
 } from "./collab.js";
+import { referencedScribePaths } from "./video-project-refs.js";
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -175,7 +176,7 @@ function mediaAuth(req, _res, next) {
   const ticket = mediaTickets.get(String(req.query.ticket || ""));
   if (!req.query.ticket) return auth(req, _res, next);
   if (!ticket || ticket.expires < Date.now()) { mediaTickets.delete(String(req.query.ticket)); return next(fail(401, "Lien média expiré", "media_ticket_expired")); }
-  const requested = { share: req.query.share || "", scope: req.query.scope || "", path: req.query.path || "", asset: req.query.asset || "" };
+  const requested = { share: req.query.share || "", scope: req.query.scope || "", path: req.query.path || "", asset: req.query.asset || "", ref: req.query.ref || "" };
   if (JSON.stringify(requested) !== JSON.stringify(ticket.loc)) return next(fail(403, "Lien média invalide"));
   loadMeta(ticket.sheet).then((meta) => {
     const user = ticket.role === "admin" ? meta?.admin : meta?.users[ticket.id];
@@ -352,6 +353,20 @@ function target(req, suppliedQuery) {
     if (!s) throw fail(404, "Partage introuvable");
     const isOwner = s.owner === id, invited = s.with.includes(id), teacher = role === "admin" && s.toTeacher;
     if (!isOwner && !invited && !teacher) throw fail(403, "Accès refusé");
+    if (q.ref) {
+      // Média lié d'un projet vidéo partagé : l'invité ne peut lire que les
+      // fichiers « Mes dossiers » du propriétaire listés dans le projet
+      // (aucun autre fichier du propriétaire n'est accessible par ce biais).
+      if (!isVideoProject(s.path)) throw fail(400, "Référence invalide");
+      const refPath = String(q.ref).replace(/\\/g, "/");
+      if (refPath.startsWith("/") || refPath.split("/").includes("..")) throw fail(400, "Référence invalide");
+      let allowed = [];
+      try { allowed = referencedScribePaths(JSON.parse(fs.readFileSync(safeJoin(path.join(sd, s.owner), s.path), "utf8")).project); }
+      catch { allowed = []; }
+      if (!allowed.includes(refPath)) throw fail(403, "Accès refusé");
+      const base = path.join(sd, s.owner);
+      return { abs: safeJoin(base, refPath), owner: s.owner, rel: refPath, share: s, fromSnapshot: false, canWrite: false, base };
+    }
     if (q.asset) {
       if (!isVideoProject(s.path) || String(q.asset).includes("/") || String(q.asset).includes("\\")) throw fail(400, "Pièce jointe invalide");
       const base = path.join(sd, s.owner), rel = `${s.path}.assets/${String(q.asset)}`;
@@ -579,7 +594,7 @@ app.post("/api/media-ticket", auth, wrap((req, res) => {
   if (mediaTickets.size >= 5_000) throw fail(503, "Trop de lectures en cours, réessaie plus tard");
   const id = crypto.randomBytes(24).toString("base64url");
   mediaTickets.set(id, { sheet: req.me.sheet, id: req.me.id, role: req.me.role, authVersion: Number((req.me.role === "admin" ? req.me.meta.admin : req.me.meta.users[req.me.id]).authVersion || 0),
-      loc: { share: req.query.share || "", scope: req.query.share ? "" : req.query.scope || "me", path: req.query.share ? "" : req.query.path || "", asset: req.query.asset || "" }, expires: Date.now() + 15 * 60_000 });
+      loc: { share: req.query.share || "", scope: req.query.share ? "" : req.query.scope || "me", path: req.query.share ? "" : req.query.path || "", asset: req.query.asset || "", ref: req.query.ref || "" }, expires: Date.now() + 15 * 60_000 });
   res.json({ ticket: id });
 }));
 app.post("/api/mkdir", auth, wrap((req, res) => { const t = target(req); needWrite(t); fs.mkdirSync(t.abs, { recursive: true }); invalidateFolderSizes(); res.json({ ok: true }); }));

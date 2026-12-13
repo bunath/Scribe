@@ -1,4 +1,14 @@
 import { describeFileAccessError, noFileCollectedError, type CollectedFiles, type SkippedFile } from "./transfer-errors";
+import { withTimeout } from "./transfer-timeout";
+
+/**
+ * Délai maximal pour lire un seul fichier local (déc. 2026) : sans borne,
+ * un handle dont le fichier est sur un support lent ou indisponible pouvait
+ * laisser la collecte — donc la reprise — attendre indéfiniment.
+ */
+const READ_FILE_TIMEOUT_MS = 30_000;
+/** Délai maximal pour parcourir un dossier entier lors d'une reprise. */
+const WALK_FOLDER_TIMEOUT_MS = 180_000;
 
 type Permission = "granted" | "denied" | "prompt";
 
@@ -54,7 +64,11 @@ export async function collectFilesFromHandles(handles: SavedFileHandle[]): Promi
   const skipped: SkippedFile[] = [];
   for (const handle of handles) {
     try {
-      files.push(await handle.getFile());
+      files.push(await withTimeout(
+        handle.getFile(),
+        READ_FILE_TIMEOUT_MS,
+        `La lecture de « ${handle.name} » prend trop de temps : le fichier est peut-être sur un support lent ou indisponible.`,
+      ));
     } catch (error) {
       skipped.push({ path: handle.name, reason: describeFileAccessError(error, handle.name) });
     }
@@ -65,7 +79,22 @@ export async function collectFilesFromHandles(handles: SavedFileHandle[]): Promi
 /** Parcours d'un dossier : chaque entrée est lue isolément, un fichier mort n'arrête pas le parcours. */
 export async function collectFilesFromDirectory(root: SavedDirectoryHandle, prefix: string): Promise<CollectedFiles> {
   const collected: CollectedFiles = { files: [], skipped: [] };
-  await walkFolder(root, prefix, collected);
+  try {
+    await withTimeout(
+      walkFolder(root, prefix, collected),
+      WALK_FOLDER_TIMEOUT_MS,
+      `Le parcours du dossier « ${prefix} » prend trop de temps : certains fichiers n'ont pas pu être relus.`,
+    );
+  } catch (error) {
+    // Le parcours a dépassé son délai : on garde les fichiers déjà collectés
+    // et on signale l'arrêt au lieu de laisser la reprise attendre sans fin.
+    // (La promesse du parcours continue en arrière-plan ; on renvoie une
+    // copie pour que ses écritures tardives ne modifient pas le résultat.)
+    return {
+      files: [...collected.files],
+      skipped: [...collected.skipped, { path: prefix, reason: describeFileAccessError(error, prefix) }],
+    };
+  }
   return collected;
 }
 
@@ -84,7 +113,11 @@ async function walkFolder(directory: SavedDirectoryHandle, prefix: string, colle
         await walkFolder(handle, relative, collected);
       } else {
         try {
-          const file = await handle.getFile();
+          const file = await withTimeout(
+            handle.getFile(),
+            READ_FILE_TIMEOUT_MS,
+            `La lecture de « ${relative} » prend trop de temps : le fichier est peut-être sur un support lent ou indisponible.`,
+          );
           try {
             Object.defineProperty(file, "webkitRelativePath", { configurable: true, value: relative });
           } catch { /* chemin relatif indisponible : l'import utilise le nom du fichier */ }
@@ -159,8 +192,11 @@ export async function forgetSavedSource(id: string) {
 
 async function permissionOf(handle: SavedFileHandle | SavedDirectoryHandle, request: boolean): Promise<Permission> {
   try {
-    if (request) return (await handle.requestPermission?.({ mode: "read" })) || (await handle.queryPermission?.({ mode: "read" })) || "denied";
-    return (await handle.queryPermission?.({ mode: "read" })) || "granted";
+    // Une vérification d'accès qui ne répond jamais (handle mort) ne doit pas
+    // bloquer la vérification des autres handles : délai de 10 s, puis on
+    // retombe sur l'état prudent (refusé si on demandait, à confirmer sinon).
+    if (request) return (await withTimeout(Promise.resolve(handle.requestPermission?.({ mode: "read" })), 10_000, "Vérification d'accès trop longue.")) || (await withTimeout(Promise.resolve(handle.queryPermission?.({ mode: "read" })), 10_000, "Vérification d'accès trop longue.")) || "denied";
+    return (await withTimeout(Promise.resolve(handle.queryPermission?.({ mode: "read" })), 10_000, "Vérification d'accès trop longue.")) || "granted";
   } catch {
     // Un handle mort ou révoqué fait échouer sa propre vérification, pas
     // celles des autres : état inconnu en lecture, refusé si on demandait.

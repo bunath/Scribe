@@ -71,6 +71,61 @@ function dismissalMatches(saved: TransferSnapshot, dismissed: DismissedTransfer)
     && (dismissed.startedAt ?? null) === (saved.startedAt ?? null);
 }
 
+/**
+ * Surveillance de blocage (déc. 2026) : un transfert restait parfois en
+ * « Préparation » pour toujours quand l'étape en cours ne se terminait
+ * jamais (conversion bloquée, requête calée, exception hors boucle).
+ * Le minuteur vérifie toutes les 15 s si le transfert actif a progressé :
+ * il faut deux contrôles d'affilée sans aucune progression ET plus de
+ * 90 s depuis la dernière activité pour déclarer le transfert bloqué.
+ * Deux contrôles sont exigés pour ne pas condamner un transfert lent mais
+ * vivant (gros fichier, machine lente) sur une seule mesure.
+ */
+export const TRANSFER_STALL_MS = 90_000;
+export const TRANSFER_STALL_CHECK_MS = 15_000;
+let stallTimer: ReturnType<typeof setInterval> | null = null;
+let lastSeenUpdatedAt = 0;
+/**
+ * Compteur monotone de progression : deux progressions dans la même
+ * milliseconde ont la même date, donc la date seule ne suffit pas à dire
+ * si le transfert a progressé depuis le dernier contrôle.
+ */
+let updateSeq = 0;
+let lastSeenSeq = 0;
+
+function armStallWatchdog() {
+  disarmStallWatchdog();
+  lastSeenUpdatedAt = snapshot?.updatedAt || Date.now();
+  lastSeenSeq = updateSeq;
+  stallTimer = setInterval(() => checkTransferStall(), TRANSFER_STALL_CHECK_MS);
+  // Ne pas retenir le processus (tests Node) quand rien d'autre ne tourne.
+  (stallTimer as unknown as { unref?: () => void }).unref?.();
+}
+function disarmStallWatchdog() {
+  if (stallTimer !== null) { clearInterval(stallTimer); stallTimer = null; }
+}
+
+/**
+ * Un contrôle de blocage, pilotable en test avec une date simulée.
+ * Ne fait rien si le transfert n'est pas actif, s'il a progressé depuis le
+ * dernier contrôle, ou si la dernière activité date de moins de
+ * TRANSFER_STALL_MS. Sinon, le transfert passe en erreur avec un message
+ * français actionnable, et le contrôleur en cours est annulé.
+ */
+export function checkTransferStall(now: number = Date.now()): void {
+  if (!snapshot || snapshot.status !== "active") { disarmStallWatchdog(); return; }
+  const updatedAt = snapshot.updatedAt || snapshot.startedAt || now;
+  if (updateSeq !== lastSeenSeq) { lastSeenSeq = updateSeq; lastSeenUpdatedAt = updatedAt; return; }
+  if (now - updatedAt <= TRANSFER_STALL_MS) return;
+  const name = snapshot.name || "ce fichier";
+  markTransfer(
+    "error",
+    "Transfert bloqué",
+    `Aucune progression depuis ${Math.round(TRANSFER_STALL_MS / 1000)} secondes : « ${name} » semble bloqué en préparation. Réessaie le transfert, ou choisis de nouveau les fichiers.`,
+  );
+  activeController?.abort();
+}
+
 function loadSnapshot(): TransferSnapshot | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -119,7 +174,9 @@ export function beginTransfer(job: Omit<TransferSnapshot, "status" | "index" | "
   // (chemin + taille + date) sont sûres même sans sourceId : elles sont
   // conservées dans les deux cas.
   snapshot = { ...job, sourceName: job.name, status: "active", index: 0, phase: "Préparation", percent: null, bytesDone: 0, startedAt: resume ? previous.startedAt || now : now, updatedAt: now, retryCount: resume ? (previous.retryCount || 0) + 1 : 0, completedPaths: resume && previous.sourceId ? previous.completedPaths || [] : [], completedFiles: resume ? previous.completedFiles || [] : [] };
+  updateSeq++;
   armTransferUnloadGuard();
+  armStallWatchdog();
   notify(true);
 }
 
@@ -163,13 +220,28 @@ function disarmTransferUnloadGuard() {
 export function updateTransfer(progress: Pick<TransferSnapshot, "index" | "total" | "name" | "phase" | "percent" | "bytesDone" | "totalBytes">) {
   if (!snapshot || snapshot.status !== "active") return;
   snapshot = { ...snapshot, ...progress, updatedAt: Date.now(), error: undefined };
+  updateSeq++;
+  notify(true);
+}
+
+/**
+ * Signale que le transfert est toujours vivant sans changer sa progression :
+ * utilisé comme battement de cœur pendant les étapes longues sans
+ * pourcentage (lecture / conversion d'un fichier), pour que le minuteur de
+ * blocage ne condamne pas un travail lent mais en cours, et pour afficher
+ * le temps écoulé à l'utilisateur.
+ */
+export function touchTransfer(phase?: string) {
+  if (!snapshot || snapshot.status !== "active") return;
+  snapshot = { ...snapshot, ...(phase ? { phase } : {}), updatedAt: Date.now() };
+  updateSeq++;
   notify(true);
 }
 
 export function markTransfer(status: TransferStatus, phase: string, error?: string) {
   if (!snapshot) return;
   snapshot = { ...snapshot, status, phase, updatedAt: Date.now(), error };
-  if (status !== "active") disarmTransferUnloadGuard();
+  if (status !== "active") { disarmTransferUnloadGuard(); disarmStallWatchdog(); }
   notify(true);
 }
 
@@ -177,6 +249,7 @@ export function markTransferOffline(message: string) {
   if (!snapshot || snapshot.status !== "active") return;
   snapshot = { ...snapshot, status: "error", phase: "Serveur indisponible", updatedAt: Date.now(), error: message };
   disarmTransferUnloadGuard();
+  disarmStallWatchdog();
   notify(true);
   activeController?.abort();
 }
@@ -201,6 +274,7 @@ export function clearTransfer() {
   activeController = null;
   snapshot = null;
   disarmTransferUnloadGuard();
+  disarmStallWatchdog();
   try { localStorage.removeItem(STORAGE_KEY); } catch { /* stockage local indisponible */ }
   notify(false);
 }

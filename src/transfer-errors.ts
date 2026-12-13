@@ -22,6 +22,9 @@ export function describeFileAccessError(error: unknown, path: string): string {
   const name = (error as { name?: string } | null)?.name || "";
   const raw = (error as { message?: string } | null)?.message || "";
   const label = `« ${path} »`;
+  if (name === "TransferTimeoutError" || /prend trop de temps/i.test(raw)) {
+    return `${label} n'a pas répondu dans les temps : le fichier est peut-être sur un support lent ou indisponible. Réessaie, ou choisis-le de nouveau.`;
+  }
   if (name === "NotFoundError" || /could not be found at the time an operation was processed/i.test(raw)) {
     return `${label} est introuvable : le fichier a été déplacé, renommé ou supprimé depuis sa sélection. Choisis-le de nouveau pour l'importer.`;
   }

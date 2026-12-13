@@ -1,3 +1,6 @@
+import { withTimeout } from "./transfer-timeout";
+import { createMemorySink, downloadStreamed } from "./file-download";
+
 // Client Scribe : l'adresse du serveur vient de la configuration de publication, jamais de l'écran de connexion.
 export type Me = { sheet: string; id: string; role: "admin" | "user"; name: string; sheetName: string; mustReset: boolean };
 export type Entry = { name: string; type: "file" | "dir"; size?: number; mtime: number };
@@ -106,23 +109,32 @@ async function callBytes(url: string, timeoutMs = 30_000): Promise<ArrayBuffer> 
   } finally { window.clearTimeout(timeout); }
 }
 
+/** Délai sans réponse du serveur pendant un envoi (morceau ou écriture directe). */
+const XHR_TIMEOUT_MS = 30_000;
+
 /** Envoi brut avec avancement réseau pour les imports de fichiers. */
 function writeWithProgress(l: Loc, data: XMLHttpRequestBodyInit, onProgress: (percent: number) => void, snap = false): Promise<void> {
   const url = `${apiBase()}/file?${qs(l, snap ? { snap: "1" } : {})}`;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    const fail = (error: Error) => { if (!settled) { settled = true; reject(error); } };
     xhr.open("PUT", url);
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    // Sans délai, une connexion calée en plein envoi attendait indéfiniment.
+    xhr.timeout = XHR_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) onProgress(Math.min(100, Math.round(event.loaded / event.total * 100)));
     };
-    xhr.onerror = () => reject(new Error("Serveur injoignable pendant l’import"));
+    xhr.onerror = () => fail(new Error("Serveur injoignable pendant l’import"));
+    xhr.ontimeout = () => fail(new Error("Le serveur ne répond plus pendant l’import ; réessaie, la reprise reprendra là où l’envoi s’était arrêté."));
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      if (settled) return;
+      if (xhr.status >= 200 && xhr.status < 300) { settled = true; resolve(); }
       else {
         let message = `Erreur ${xhr.status}`;
         try { message = JSON.parse(xhr.responseText).error || message; } catch { /* réponse non JSON */ }
-        reject(new Error(message));
+        fail(new Error(message));
       }
     };
     xhr.send(data);
@@ -133,24 +145,30 @@ function sendChunk(id: string, offset: number, chunk: Blob, fileSize: number, ch
   const url = apiBase() + "/upload/" + encodeURIComponent(id) + "/chunk?offset=" + offset;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    const fail = (error: Error) => { if (!settled) { settled = true; reject(error); } };
     const abort = () => xhr.abort();
     xhr.open("PUT", url);
     if (token) xhr.setRequestHeader("Authorization", "Bearer " + token);
     xhr.setRequestHeader("X-Chunk-SHA256", chunkHash);
+    // Sans délai, une connexion calée en plein morceau attendait indéfiniment.
+    xhr.timeout = XHR_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && fileSize > 0) onProgress(Math.min(100, Math.round((offset + event.loaded) / fileSize * 100)));
     };
-    xhr.onerror = () => reject(new Error("Connexion interrompue; reprise de l’import…"));
-    xhr.onabort = () => reject(new Error("Import interrompu"));
+    xhr.onerror = () => fail(new Error("Connexion interrompue; reprise de l’import…"));
+    xhr.ontimeout = () => fail(new Error("Le serveur ne répond plus pendant l’envoi du morceau ; reprise de l’import…"));
+    xhr.onabort = () => fail(new Error("Import interrompu"));
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      if (settled) return;
+      if (xhr.status >= 200 && xhr.status < 300) { settled = true; resolve(); }
       else {
         let message = "Erreur " + xhr.status;
         try { message = JSON.parse(xhr.responseText).error || message; } catch { /* réponse non JSON */ }
-        reject(Object.assign(new Error(message), { status: xhr.status }));
+        fail(Object.assign(new Error(message), { status: xhr.status }));
       }
     };
-    if (signal?.aborted) { reject(new Error("Import interrompu")); return; }
+    if (signal?.aborted) { fail(new Error("Import interrompu")); return; }
     signal?.addEventListener("abort", abort, { once: true });
     xhr.onloadend = () => signal?.removeEventListener("abort", abort);
     xhr.send(chunk);
@@ -167,7 +185,22 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
     const end = Math.min(file.size, offset + chunkSize);
     try {
       const chunk = file.slice(offset, end);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await chunk.arrayBuffer()));
+      // La lecture du morceau sur disque n'avait aucun délai : un fichier
+      // devenu illisible (déplacé, support indisponible) pouvait bloquer
+      // l'import sans erreur. Passé 30 s, le morceau est réessayé puis le
+      // fichier est compté en échec et l'import continue avec le suivant.
+      const chunkBuffer = await withTimeout(
+        chunk.arrayBuffer(),
+        30_000,
+        `La lecture du fichier « ${file.name} » prend trop de temps : il a peut-être été déplacé ou son support est indisponible.`,
+        signal,
+      );
+      const digest = new Uint8Array(await withTimeout(
+        crypto.subtle.digest("SHA-256", chunkBuffer),
+        30_000,
+        `La préparation du morceau de « ${file.name} » prend trop de temps.`,
+        signal,
+      ));
       const chunkHash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
       await sendChunk(session.id, offset, chunk, file.size, chunkHash, onProgress, signal);
       offset = end; failures = 0; onProgress(Math.floor(offset / file.size * 100));
@@ -185,65 +218,59 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
   onProgress(100);
 }
 
-const DOWNLOAD_CHUNK = 4 * 1024 * 1024;
+export type DownloadResumableOptions = {
+  /** Délai maximal pour la requête HEAD initiale (15 s par défaut). */
+  headTimeoutMs?: number;
+  /** Délai maximal sans aucun octet reçu, par requête et par lecture (30 s par défaut). */
+  chunkTimeoutMs?: number;
+  /** Nombre de tentatives par morceau, première tentative incluse (5 par défaut). */
+  maxAttempts?: number;
+  /**
+   * Renouvelle l'URL de téléchargement (nouveau ticket média) avant
+   * expiration et sur 401 : sans elle, un ticket expiré en cours de route
+   * arrête le téléchargement avec une erreur claire.
+   */
+  refreshUrl?: () => Promise<string>;
+};
 
 /**
  * Téléchargement reprenable par morceaux (en-tête Range, issue #3 « export reprise »).
  * Le serveur sert GET /file via sendFile, qui gère Range. Chaque morceau est
- * re-demandé jusqu'à 4 fois en cas de coupure, puis le téléchargement reprend
- * au dernier morceau validé au lieu de repartir de zéro. Si le serveur ne
- * gère pas Range (réponse 200 au lieu de 206), le corps reçu vaut pour tout
- * le fichier. Si la taille est inconnue, on retombe sur un téléchargement
- * simple en une fois.
+ * re-demandé en cas de coupure, puis le téléchargement reprend au dernier
+ * morceau validé au lieu de repartir de zéro. Si le serveur ne gère pas Range
+ * (réponse 200 au lieu de 206) sur le premier morceau, le corps reçu vaut
+ * pour tout le fichier. Si la taille est inconnue, on retombe sur un
+ * téléchargement simple en une fois.
+ *
+ * Bornes de temps (déc. 2026) : avant, ni le HEAD initial, ni chaque requête
+ * de morceau, ni la lecture du corps n'avaient de délai — une requête qui ne
+ * répondait jamais ou un corps qui ne délivrait plus rien bloquait le
+ * téléchargement indéfiniment, sans erreur et sans possibilité d'annuler.
+ * Désormais, chaque étape est bornée par un délai d'inactivité : passé ce
+ * délai sans octet reçu, le morceau est réessayé, puis le téléchargement
+ * échoue avec un message français clair au lieu de rester bloqué.
+ *
+ * Mémoire (déc. 2026) : cette fonction accumule le fichier en mémoire avant
+ * de rendre un Blob — elle reste adaptée aux fichiers ordinaires, mais pas
+ * aux très gros volumes. Pour 110 Go, utiliser `downloadStreamed`
+ * (file-download.ts) avec un puits sur disque (File System Access API).
  */
-export async function downloadResumable(url: string, onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<Blob> {
-  const failIfAborted = () => { if (signal?.aborted) throw new Error("Téléchargement interrompu"); };
-  const fetchOnce = (init: RequestInit) => fetch(url, { ...init, signal });
-  let size: number | null = null;
-  try {
-    const head = await fetchOnce({ method: "HEAD" });
-    if (head.ok) {
-      const length = Number(head.headers.get("content-length"));
-      if (Number.isSafeInteger(length) && length >= 0) size = length;
-    }
-  } catch { /* taille inconnue : on tente quand même le téléchargement simple */ }
-  failIfAborted();
-  if (size === null || size === 0) {
-    const res = await fetchOnce({});
-    if (!res.ok) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
-    onProgress?.(100);
-    return await res.blob();
-  }
-  const parts: BlobPart[] = [];
-  let offset = 0;
-  while (offset < size) {
-    failIfAborted();
-    const end = Math.min(size, offset + DOWNLOAD_CHUNK);
-    let attempt = 0;
-    for (;;) {
-      try {
-        const res = await fetchOnce({ headers: { Range: `bytes=${offset}-${end - 1}` } });
-        if (res.status === 200 && offset === 0) {
-          // Le serveur ignore Range : le corps est le fichier entier.
-          onProgress?.(100);
-          return await res.blob();
-        }
-        if (res.status === 416) throw new Error("Le serveur ne peut pas reprendre ce téléchargement. Réessaie depuis le début.");
-        if (!res.ok || res.status !== 206) throw new Error(`Erreur ${res.status} pendant le téléchargement`);
-        const chunk = await res.arrayBuffer();
-        if (chunk.byteLength !== end - offset) throw new Error("Morceau incomplet reçu du serveur");
-        parts.push(chunk);
-        offset = end;
-        onProgress?.(Math.floor(offset / size * 100));
-        break;
-      } catch (e) {
-        failIfAborted();
-        if (++attempt > 4) throw e;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, attempt * 800)));
-      }
-    }
-  }
-  return new Blob(parts);
+export async function downloadResumable(
+  url: string,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal,
+  options: DownloadResumableOptions = {},
+): Promise<Blob> {
+  const sink = createMemorySink();
+  await downloadStreamed(url, sink, {
+    ...options,
+    signal,
+    onProgress: (progress) => {
+      if (progress.percent !== null) onProgress?.(progress.percent);
+    },
+  });
+  onProgress?.(100);
+  return sink.toBlob();
 }
 
 export const A = {

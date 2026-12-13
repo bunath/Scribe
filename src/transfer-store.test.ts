@@ -1,4 +1,4 @@
-// @ts-nocheck — node:test n'a pas de types dans ce projet (@types/node absent des devDependencies) ; le fichier est vérifié par l'exécution (node --test).
+// @ts-nocheck — node:test n'a pas de types dans ce projet (@types/node absent des devDependencies) ; le fichier est vérifié par l'exécution (tsx --test).
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -33,6 +33,15 @@ const job = (overrides = {}) => ({
   scope: "me", dir: "", mode: "files", total: 2, totalBytes: 100,
   name: "2 fichiers", sourceId: "source-1", ...overrides,
 });
+/** Un transfert actif tout neuf, dans une instance fraîche du module. */
+const freshJobStore = async () => {
+  resetStorage();
+  const store = await freshStore();
+  store.beginTransfer({
+    scope: "me", dir: "", mode: "files", total: 2, totalBytes: 1000, name: "2 fichiers",
+  });
+  return store;
+};
 
 test("la croix ferme durablement la reprise : le bandeau ne revient pas au redémarrage", async () => {
   resetStorage();
@@ -95,4 +104,69 @@ test("la reprise conserve les fichiers terminés ; une autre source repart de z�
   // Nouvelle sélection (autre source) : rien n'est considéré comme envoyé.
   store.beginTransfer(job({ sourceId: "source-2" }));
   assert.equal(store.isTransferFileComplete({ path: "a.docx", size: 10, lastModified: 123 }, false), false);
+});
+
+test("un transfert sans progression bascule en erreur après le délai de blocage", async () => {
+  const store = await freshJobStore();
+  const started = store.getTransferSnapshot();
+  assert.equal(started.status, "active");
+  assert.equal(started.phase, "Préparation");
+  // Premier contrôle : on mémorise la dernière activité, pas d'erreur.
+  store.checkTransferStall(started.updatedAt + 10_000);
+  assert.equal(store.getTransferSnapshot().status, "active");
+  // Deuxième contrôle, bien après le délai, sans aucune progression entre-temps.
+  store.checkTransferStall(started.updatedAt + 200_000);
+  const stuck = store.getTransferSnapshot();
+  assert.equal(stuck.status, "error");
+  assert.match(stuck.phase, /bloqué/i);
+  assert.match(stuck.error || "", /90 secondes|progression/);
+});
+
+test("une progression récente empêche le basculement en erreur", async () => {
+  const store = await freshJobStore();
+  const started = store.getTransferSnapshot();
+  store.checkTransferStall(started.updatedAt + 10_000);
+  // De la progression arrive : la dernière activité avance, le minuteur repart.
+  store.updateTransfer({ index: 0, total: 2, name: "a.docx", phase: "Envoi par morceaux", percent: 10, bytesDone: 100, totalBytes: 1000 });
+  const progressed = store.getTransferSnapshot();
+  assert.equal(progressed.status, "active");
+  // Même en regardant loin dans le futur, une seule vérification sans
+  // progression constatée ne suffit pas : il faut deux contrôles d'affilée.
+  store.checkTransferStall(progressed.updatedAt + 200_000);
+  assert.equal(store.getTransferSnapshot().status, "active");
+  // … mais si rien ne bouge ensuite, le transfert finit par être déclaré bloqué.
+  store.checkTransferStall(progressed.updatedAt + 400_000);
+  assert.equal(store.getTransferSnapshot().status, "error");
+});
+
+test("le minuteur ne déclare pas bloqué un transfert terminé ou mis en pause", async () => {
+  const store = await freshJobStore();
+  const started = store.getTransferSnapshot();
+  store.markTransfer("complete", "Import terminé");
+  store.checkTransferStall(started.updatedAt + 500_000);
+  assert.equal(store.getTransferSnapshot().status, "complete");
+
+  const store2 = await freshJobStore();
+  store2.markTransfer("paused", "En pause", "Import mis en pause.");
+  store2.checkTransferStall(Date.now() + 500_000);
+  assert.equal(store2.getTransferSnapshot().status, "paused");
+});
+
+test("clearTransfer désarme la surveillance", async () => {
+  const store = await freshJobStore();
+  store.clearTransfer();
+  assert.equal(store.getTransferSnapshot(), null);
+  store.checkTransferStall(Date.now() + 500_000);
+  assert.equal(store.getTransferSnapshot(), null);
+});
+
+test("touchTransfer signale une activité sans changer la progression", async () => {
+  const store = await freshJobStore();
+  const started = store.getTransferSnapshot();
+  store.touchTransfer("Lecture du texte… 12 s");
+  const touched = store.getTransferSnapshot();
+  assert.equal(touched.status, "active");
+  assert.equal(touched.phase, "Lecture du texte… 12 s");
+  assert.equal(touched.percent, null);
+  assert.ok((touched.updatedAt || 0) >= (started.updatedAt || 0));
 });

@@ -3,9 +3,10 @@ import { FileText, Film, Folder, FolderPlus, HardDrive, Image as ImageIcon, Load
 import { A, type Entry, type Me } from "./api";
 import type { Open } from "./App";
 import ShareDialog from "./ShareDialog";
-import { docTitle, esc, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, isWordDocument, join, parent } from "./util";
+import { docTitle, ext, fmtDate, fmtSize, isDoc, isVideoProject, isWordDoc, isWordDocument, join, parent } from "./util";
 import { createBlankWordDocument, importHtmlToWordDocument, wordDocumentToDocx } from "./word-document";
-import { beginTransfer, clearTransfer, getTransferSnapshot, isTransferFileComplete, markTransfer, markTransferFileComplete, pauseTransfer, setTransferController, updateTransfer, useTransferSnapshot } from "./transfer-store";
+import { convertTextFileToDocx } from "./convert-text-file";
+import { beginTransfer, clearTransfer, getTransferSnapshot, isTransferFileComplete, markTransfer, markTransferFileComplete, pauseTransfer, setTransferController, touchTransfer, updateTransfer, useTransferSnapshot } from "./transfer-store";
 import { filesFromSavedSource, forgetSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
 import { formatSkippedNotice } from "./transfer-errors";
 import { describeFolderSizeError } from "./folder-size-error";
@@ -132,6 +133,12 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
     const mode = selected.some((file) => !!(file as File & { webkitRelativePath?: string }).webkitRelativePath) ? "folder" : "files";
     beginTransfer({ scope, dir, mode, total: selected.length, totalBytes, name: selected.length > 1 ? `${selected.length} fichiers` : selected[0].name, sourceId });
     const controller = new AbortController(); uploadAbort.current = controller; setTransferController(controller);
+    // Filet de sécurité (déc. 2026) : toute erreur inattendue hors de la
+    // boucle par fichier (rafraîchissement de la liste, marquage, …) faisait
+    // sortir de upload() sans toucher au transfert, qui restait alors en
+    // « Préparation » pour toujours. Désormais, elle bascule le transfert
+    // en erreur avec un message clair au lieu de le laisser bloqué.
+    try {
     let completedBytes = 0, succeeded = 0, alreadyDone = 0, paused = false;
     // Fichier déjà entièrement envoyé : reconnu par empreinte (chemin +
     // taille + date) même quand la source a été rechoisie sans accès
@@ -163,15 +170,26 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         completedBytes += f.size; succeeded++; alreadyDone++;
         continue;
       }
+      // Conversion .txt/.html → DOCX : bornée (60 s par étape) et
+      // interruptible (voir convert-text-file.ts). Avant, une conversion
+      // qui ne se terminait jamais laissait le fichier bloqué en
+      // « Préparation » sans erreur, et « Mettre en pause » ne pouvait
+      // rien y faire. Le battement de cœur affiche le temps écoulé et
+      // prouve au minuteur de blocage que le transfert est vivant.
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
       try {
         if ((["html", "htm"].includes(e) || e === "txt") && f.size <= conversionLimit) {
           setFileProgress(null, "Lecture du texte…");
-          const text = await f.text();
-          const html = e === "txt" ? text.split(/\r?\n+/).map((line) => `<p>${esc(line)}</p>`).join("") : text.replace(/^[\s\S]*?<body[^>]*>|<\/body>[\s\S]*$/gi, "");
-          const wordData = await importHtmlToWordDocument(html);
-          const docx = await wordDocumentToDocx(wordData);
+          const conversionStartedAt = Date.now();
+          heartbeat = setInterval(() => {
+            const seconds = Math.max(1, Math.round((Date.now() - conversionStartedAt) / 1000));
+            setFileProgress(null, `Lecture du texte… ${seconds} s`);
+            touchTransfer(`Lecture du texte… ${seconds} s`);
+          }, 5000);
+          const { docx, name: docxName } = await convertTextFileToDocx(f, { signal: controller.signal });
+          clearInterval(heartbeat); heartbeat = undefined;
           path = join(dir, `${[...segments, original.replace(/\.[^.]+$/, "")].join("/")}.docx`);
-          source = new File([docx], original.replace(/\.[^.]+$/, ".docx"), { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", lastModified: f.lastModified });
+          source = new File([docx], docxName, { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", lastModified: f.lastModified });
           phase = "Enregistrement du document DOCX";
         }
         setFileProgress(0);
@@ -182,6 +200,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         if (controller.signal.aborted) { paused = true; break; }
         failures.push(`${relativePath} : ${(e as Error).message}`);
       } finally {
+        if (heartbeat !== undefined) clearInterval(heartbeat);
         if (!paused) completedBytes += f.size;
       }
       if (paused) break;
@@ -209,6 +228,18 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         else markTransfer("complete", complete.phase);
       }
       window.setTimeout(() => setProgress(null), 8000);
+    }
+    } catch (e) {
+      // Voir le filet de sécurité en tête de upload() : on ne laisse jamais
+      // un transfert « actif » en « Préparation » après une erreur inattendue.
+      const current = getTransferSnapshot();
+      if (current?.status === "active") {
+        const message = (e as Error).message || "Une erreur inattendue a arrêté l'import.";
+        markTransfer("error", "Import arrêté", message);
+        setErr(message);
+      }
+    } finally {
+      uploadAbort.current = null; setTransferController(null);
     }
   };
 

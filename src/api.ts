@@ -8,8 +8,10 @@ export type Entry = { name: string; type: "file" | "dir"; size?: number; mtime: 
 export type CorrectionInfo = { at: number; status: string; comment?: string };
 export type Correction = { submitted: string; corrected: string; at: number; status: string; comment?: string };
 export type Share = { id: string; name: string; path: string; owner: string; ownerName: string; with: string[]; withNames: string[]; teacherName: string | null; mode: "view" | "edit"; toTeacher: boolean; createdAt: number; sourceDeleted: boolean; hasSnapshot: boolean; submission: { at: number; size: number } | null; correction: CorrectionInfo | null };
-/** Où se trouve un fichier : mon dossier, le dossier partagé, ou un document partagé avec moi. */
-export type Loc = { scope?: "me" | "shared"; path?: string; share?: string; asset?: string };
+/** Où se trouve un fichier : mon dossier, le dossier partagé, ou un document partagé avec moi.
+ *  `ref` : pour un projet vidéo partagé, chemin « Mes dossiers » du propriétaire,
+ *  référencé par le projet (serveur : route share + ref). */
+export type Loc = { scope?: "me" | "shared"; path?: string; share?: string; asset?: string; ref?: string };
 export type Version = { at: number; by: string; userId: string; role: string; size: number };
 /** Collaboration (issue #4) : qui est présent sur un document et qui détient le verrou d'édition. */
 export type PresenceUser = { userId: string; name: string; role: string; mode: "edit" | "view" | "correction"; since: number };
@@ -60,7 +62,7 @@ export function logout() { token = ""; sessionStorage.removeItem("scribe_token")
 export const hasToken = () => !!token;
 
 const qs = (l: Loc, extra: Record<string, string> = {}) =>
-  new URLSearchParams({ ...(l.share ? { share: l.share, ...(l.asset ? { asset: l.asset } : {}) } : { scope: l.scope || "me", path: l.path || "" }), ...extra }).toString();
+  new URLSearchParams({ ...(l.share ? { share: l.share, ...(l.asset ? { asset: l.asset } : {}), ...(l.ref ? { ref: l.ref } : {}) } : { scope: l.scope || "me", path: l.path || "" }), ...extra }).toString();
 
 async function call<T>(method: string, url: string, body?: unknown, raw?: BodyInit, timeoutMs = 15_000): Promise<T> {
   const res = await fetchWithTimeout(apiBase() + url, {

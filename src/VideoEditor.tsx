@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowUp, FileAudio, FileImage, FileVideo, Film, Folder, History, LoaderCircle, LockKeyhole, Save } from "lucide-react";
+import { ArrowLeft, ArrowUp, Eraser, FileAudio, FileImage, FileVideo, Film, Folder, History, LoaderCircle, LockKeyhole, Package, Save, Upload } from "lucide-react";
 import { A, type Entry, type Loc, type Version } from "./api";
 import type { Open } from "./App";
+import { useConfirm } from "./confirm-dialog";
 import { docTitle, ext, fmtSize } from "./util";
+import { assetDirPath, findMissingMedia, findOrphanAssets, mediaDisplayName, mediaSignature, packageFilename, safeFilePart } from "./video-media";
 
 type OpenReelMedia = { id: string; name?: string; scribeFile?: string; scribeReference?: { scope: "me" | "shared"; path: string }; metadata?: { fileSize?: number }; [key: string]: unknown };
 type OpenReelProject = { id: string; mediaLibrary?: { items?: OpenReelMedia[] }; tracks?: { items?: unknown[] }[]; [key: string]: unknown };
 type VideoScribeFile = { schemaVersion: 1; editor: "openreel"; project: OpenReelProject | null };
 type SaveState = "loading" | "saved" | "dirty" | "saving" | "error";
-type ScribeMessage = { type?: string; project?: OpenReelProject; mediaId?: string; name?: string; path?: string; blob?: Blob; requestId?: string; message?: string; reference?: { scope: "me" | "shared"; path: string } };
+type ScribeMessage = { type?: string; project?: OpenReelProject; mediaId?: string; name?: string; path?: string; blob?: Blob; requestId?: string; message?: string; reference?: { scope: "me" | "shared"; path: string }; removed?: { mediaId?: string; name?: string; scribeFile?: string }[] };
 
 const emptyFile = (): VideoScribeFile => ({ schemaVersion: 1, editor: "openreel", project: null });
-const safePart = (value: string) => value.replace(/[\\/<>:"|?*]/g, "-").slice(0, 150) || "media";
 const assetLoc = (project: Loc, filename: string): Loc => project.share
   ? { share: project.share, asset: filename }
   : { scope: project.scope || "me", path: `${project.path || ""}.assets/${filename}` };
@@ -76,6 +77,82 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
   const [cloudEntries, setCloudEntries] = useState<Entry[]>([]);
   const [cloudLoading, setCloudLoading] = useState(false);
   const [cloudError, setCloudError] = useState("");
+  const [missing, setMissing] = useState<OpenReelMedia[]>([]);
+  const [cleaning, setCleaning] = useState(false);
+  const [packageBusy, setPackageBusy] = useState<"export" | "import" | null>(null);
+  const packageInputRef = useRef<HTMLInputElement>(null);
+  const pendingPackageRef = useRef<{ kind: "export" | "import"; requestId: string } | null>(null);
+  const { confirm, dialog: confirmDialog } = useConfirm();
+  const missingRef = useRef<OpenReelMedia[]>([]);
+  const checkedSignatureRef = useRef<string | null>(null);
+
+  // Médias manquants : vérifie l'existence de chaque fichier d'asset et de
+  // chaque lien Scribe du projet. Un média absent bloque la sauvegarde
+  // (voir saveProject) au lieu de laisser le projet s'enregistrer incomplet.
+  // Pour un projet partagé, un lien « Mes dossiers » du propriétaire est
+  // vérifié via le partage (serveur : route share + ref).
+  const checkMedia = useCallback(async (): Promise<OpenReelMedia[]> => {
+    const project = fileRef.current.project;
+    const items = project?.mediaLibrary?.items || [];
+    if (!items.length) {
+      setMissing([]);
+      missingRef.current = [];
+      checkedSignatureRef.current = mediaSignature(project);
+      return [];
+    }
+    const existingAssets = new Set<string>();
+    const existingReferences = new Set<string>();
+    await Promise.all(items.map(async (item) => {
+      try {
+        if (item.scribeFile) {
+          const info = await A.fileInfo(assetLoc(open.loc, item.scribeFile));
+          if (info.exists) existingAssets.add(item.scribeFile);
+        } else if (item.scribeReference) {
+          const loc: Loc = item.scribeReference.scope === "me" && open.loc.share
+            ? { share: open.loc.share, ref: item.scribeReference.path }
+            : item.scribeReference;
+          const info = await A.fileInfo(loc);
+          if (info.exists) existingReferences.add(item.scribeReference.path);
+        }
+      } catch { /* absent : le média sera listé comme manquant */ }
+    }));
+    const found = findMissingMedia(project, existingAssets, existingReferences);
+    setMissing(found);
+    missingRef.current = found;
+    checkedSignatureRef.current = mediaSignature(project);
+    return found;
+  }, [open.loc]);
+
+  // Nettoyage des assets orphelins : fichiers du dossier `<projet>.assets/`
+  // que plus aucun média du projet ne référence. Ne supprime jamais un
+  // fichier encore référencé (findOrphanAssets).
+  const cleanupOrphans = useCallback(async () => {
+    if (!open.canWrite || open.loc.share || cleaning) return;
+    setCleaning(true);
+    try {
+      let names: string[] = [];
+      try {
+        names = (await A.ls({ scope: open.loc.scope || "me", path: assetDirPath(open.loc.path || "") }))
+          .entries.filter((entry) => entry.type === "file").map((entry) => entry.name);
+      } catch { names = []; /* dossier d'assets absent : rien à nettoyer */ }
+      const orphans = findOrphanAssets(fileRef.current.project, names);
+      if (!orphans.length) { setMessage("Aucun média inutilisé dans le dossier du projet."); return; }
+      const ok = await confirm({
+        title: "Nettoyer les médias inutilisés ?",
+        message: `Retirer ${orphans.length} fichier(s) du dossier du projet ?\n${orphans.slice(0, 5).join("\n")}${orphans.length > 5 ? `\n… et ${orphans.length - 5} autre(s)` : ""}\nLes médias du montage ne sont pas touchés.`,
+        confirmLabel: "Retirer",
+        danger: true,
+      });
+      if (!ok) return;
+      let removed = 0;
+      for (const name of orphans) {
+        try { await A.del(assetLoc(open.loc, name)); removed++; } catch { /* déjà supprimé : on continue les autres */ }
+      }
+      setMessage(removed
+        ? `${removed} fichier(s) inutilisé(s) retiré(s) du dossier du projet.`
+        : "Impossible de retirer les fichiers inutilisés.");
+    } finally { setCleaning(false); }
+  }, [open.canWrite, open.loc, cleaning, confirm]);
 
   const toolUrl = (() => {
     const base = new URL(import.meta.env.BASE_URL, document.baseURI);
@@ -86,10 +163,73 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
   })();
   const origin = new URL(toolUrl).origin;
 
+  // Export portable (format OREELPACK01, un seul fichier .oreelpack avec
+  // tous les médias) : l'iframe construit le paquet, Scribe l'enregistre
+  // à côté du projet, comme l'export MP4.
+  const exportPackage = useCallback(() => {
+    const frame = iframeRef.current?.contentWindow;
+    if (!frame || !frameReady || packageBusy !== null) return;
+    const requestId = crypto.randomUUID();
+    pendingPackageRef.current = { kind: "export", requestId };
+    setPackageBusy("export");
+    setMessage("Préparation de l'export du projet…");
+    frame.postMessage({ type: "SCRIBE_PACKAGE_EXPORT", requestId }, origin);
+    window.setTimeout(() => {
+      const pending = pendingPackageRef.current;
+      if (pending && pending.requestId === requestId) {
+        pendingPackageRef.current = null;
+        setPackageBusy(null);
+        setState("error");
+        setMessage("L'éditeur vidéo ne répond pas. Reconstruis-le avec « pnpm video:build », puis réessaie.");
+      }
+    }, 60_000);
+  }, [frameReady, origin, packageBusy]);
+
+  // Import d'un paquet .oreelpack : l'iframe l'ouvre comme une copie
+  // indépendante, puis renvoie ses médias à Scribe (SCRIBE_MEDIA).
+  const importPackageFile = useCallback(async (file: File) => {
+    const frame = iframeRef.current?.contentWindow;
+    if (!frame || !frameReady || packageBusy !== null) return;
+    const hasContent = (fileRef.current.project?.mediaLibrary?.items?.length || 0) > 0;
+    if (hasContent) {
+      const ok = await confirm({
+        title: "Importer un projet ?",
+        message: "Le montage actuel sera remplacé par le projet importé. Les médias du projet importé seront envoyés dans le dossier du projet.",
+        confirmLabel: "Importer",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    const requestId = crypto.randomUUID();
+    pendingPackageRef.current = { kind: "import", requestId };
+    setPackageBusy("import");
+    setMessage("Import du projet…");
+    frame.postMessage({ type: "SCRIBE_PACKAGE_IMPORT", requestId, blob: file }, origin);
+    window.setTimeout(() => {
+      const pending = pendingPackageRef.current;
+      if (pending && pending.requestId === requestId) {
+        pendingPackageRef.current = null;
+        setPackageBusy(null);
+        setState("error");
+        setMessage("L'éditeur vidéo ne répond pas. Reconstruis-le avec « pnpm video:build », puis réessaie.");
+      }
+    }, 60_000);
+  }, [frameReady, origin, packageBusy, confirm]);
+
   const saveProject = useCallback((snapshot = false): Promise<boolean> => {
     if (!open.canWrite) return Promise.resolve(false);
     const task = saveQueue.current.catch(() => false).then(async () => {
       const current = fileRef.current;
+      // Un média dont la liste a changé depuis la dernière vérification est
+      // revérifié avant d'écrire : pas d'enregistrement silencieux d'un
+      // projet incomplet.
+      if (mediaSignature(current.project) !== checkedSignatureRef.current) await checkMedia();
+      if (missingRef.current.length) {
+        const names = missingRef.current.slice(0, 3).map(mediaDisplayName).join(", ");
+        setState("error");
+        setMessage(`Média manquant : ${names}${missingRef.current.length > 3 ? ` (+${missingRef.current.length - 3} autre(s))` : ""} — réimporte-le dans OpenReel ou retire-le du montage avant d'enregistrer.`);
+        return false;
+      }
       const missingAssets = (current.project?.mediaLibrary?.items || []).filter((item) => Number(item.metadata?.fileSize || 0) > 0 && !item.scribeFile && !item.scribeReference);
       if (missingAssets.length) {
         setState(activeUploads.current.size ? "saving" : "error");
@@ -112,7 +252,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
     });
     saveQueue.current = task;
     return task;
-  }, [open.canWrite, open.loc]);
+  }, [open.canWrite, open.loc, checkMedia]);
 
   useEffect(() => {
     let active = true;
@@ -134,6 +274,10 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
     });
     return () => { active = false; window.clearTimeout(autosaveTimer.current); };
   }, [open.loc]);
+
+  useEffect(() => {
+    if (loaded) void checkMedia();
+  }, [loaded, checkMedia]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -167,6 +311,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
       if (data.type === "SCRIBE_DIRTY" && data.project && typeof data.project.id === "string") {
         fileRef.current = { schemaVersion: 1, editor: "openreel", project: data.project };
         setState("dirty");
+        if (mediaSignature(data.project) !== checkedSignatureRef.current) void checkMedia();
         const missing = (data.project.mediaLibrary?.items || []).filter((item) => Number(item.metadata?.fileSize || 0) > 0 && !item.scribeFile && !item.scribeReference);
         if (missing.length && !activeUploads.current.size) {
           setState("error");
@@ -188,7 +333,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         }
         if (activeUploads.current.has(mediaId)) return;
         activeUploads.current.add(mediaId);
-        const filename = `${safePart(mediaId)}-${safePart(data.name || "media")}`;
+        const filename = `${safeFilePart(mediaId)}-${safeFilePart(data.name || "media")}`;
         uploadQueue.current = uploadQueue.current.then(async () => {
           if (!active) return;
           setState("saving");
@@ -219,11 +364,17 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         return;
       }
       if (data.type === "SCRIBE_MEDIA_REQUEST" && data.mediaId && (data.path || data.reference?.path)) {
-        const location = data.reference ? data.reference : assetLoc(open.loc, data.path!);
+        // Projet partagé : un lien « Mes dossiers » du propriétaire est
+        // résolu via le partage (serveur : route share + ref), pas dans
+        // le dossier de l'invité.
+        const location: Loc = data.reference
+          ? (data.reference.scope === "me" && open.loc.share ? { share: open.loc.share, ref: data.reference.path } : data.reference)
+          : assetLoc(open.loc, data.path!);
         void A.fileUrl(location).then((url) => post({ type: "SCRIBE_MEDIA_URL", mediaId: data.mediaId, url })).catch((error) => {
           post({ type: "SCRIBE_MEDIA_ERROR", mediaId: data.mediaId, message: (error as Error).message });
           setState("error");
           setMessage(`Impossible de charger le média « ${data.path || data.reference?.path} » : ${(error as Error).message}`);
+          void checkMedia();
         });
         return;
       }
@@ -236,7 +387,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         if (activeUploads.current.has(requestId)) return;
         activeUploads.current.add(requestId);
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const filename = `${safePart(title)}-${stamp}.mp4`;
+        const filename = `${safeFilePart(title)}-${stamp}.mp4`;
         uploadQueue.current = uploadQueue.current.then(async () => {
           try {
             const file = new File([data.blob!], filename, { type: "video/mp4", lastModified: Date.now() });
@@ -254,6 +405,67 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
             setProgress(null);
           }
         });
+        return;
+      }
+      if (data.type === "SCRIBE_MEDIA_REMOVED" && Array.isArray(data.removed) && data.removed.length) {
+        // Un média vient d'être retiré du montage dans l'iframe : proposer
+        // de retirer aussi son fichier du dossier du projet.
+        const withFile = data.removed.filter((entry) => entry?.scribeFile);
+        if (!withFile.length || !open.canWrite || open.loc.share) return;
+        const names = withFile.map((entry) => entry.name || entry.scribeFile!).slice(0, 5);
+        void (async () => {
+          const ok = await confirm({
+            title: "Média retiré du montage",
+            message: `Retirer aussi ${withFile.length === 1 ? "son fichier" : "leurs fichiers"} du dossier du projet ?\n${names.join("\n")}${withFile.length > 5 ? `\n… et ${withFile.length - 5} autre(s)` : ""}`,
+            confirmLabel: "Retirer aussi",
+            danger: true,
+          });
+          if (!ok) return;
+          for (const entry of withFile) {
+            try { await A.del(assetLoc(open.loc, entry.scribeFile!)); } catch { /* déjà supprimé */ }
+          }
+          setMessage("Fichier(s) retiré(s) du dossier du projet.");
+        })();
+        return;
+      }
+      if (data.type === "SCRIBE_PACKAGE_EXPORTED" && data.requestId && data.blob instanceof Blob) {
+        const pending = pendingPackageRef.current;
+        if (!pending || pending.kind !== "export" || pending.requestId !== data.requestId) return;
+        pendingPackageRef.current = null;
+        setPackageBusy(null);
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const filename = packageFilename(title, stamp);
+        const file = new File([data.blob], filename, { type: "application/octet-stream", lastModified: Date.now() });
+        setMessage(`Enregistrement du projet portable · ${filename}…`);
+        uploadQueue.current = uploadQueue.current.then(async () => {
+          try {
+            await A.uploadFile(siblingLoc(open.loc, filename), file, (percent) => {
+              setProgress(percent);
+              setMessage(`Enregistrement du projet portable · ${percent}% · ${fmtSize(Math.round(file.size * percent / 100))} / ${fmtSize(file.size)}`);
+            });
+            setMessage(`Projet exporté : ${filename} — un seul fichier, avec tous les médias.`);
+          } catch (error) {
+            setState("error");
+            setMessage(`Enregistrement du projet exporté impossible : ${(error as Error).message}`);
+          } finally { setProgress(null); }
+        });
+        return;
+      }
+      if (data.type === "SCRIBE_PACKAGE_IMPORTED" && data.requestId) {
+        const pending = pendingPackageRef.current;
+        if (!pending || pending.kind !== "import" || pending.requestId !== data.requestId) return;
+        pendingPackageRef.current = null;
+        setPackageBusy(null);
+        setMessage("Projet importé — les médias sont en cours d'envoi dans Scribe.");
+        return;
+      }
+      if (data.type === "SCRIBE_PACKAGE_ERROR" && data.requestId) {
+        const pending = pendingPackageRef.current;
+        if (!pending || pending.requestId !== data.requestId) return;
+        pendingPackageRef.current = null;
+        setPackageBusy(null);
+        setState("error");
+        setMessage(data.message || "Export ou import du projet impossible.");
         return;
       }
       if (data.type === "SCRIBE_SAVED") {
@@ -276,7 +488,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
       window.clearInterval(readyTimer);
       window.removeEventListener("message", onMessage);
     };
-  }, [loaded, open.canWrite, open.loc, origin, saveProject, title]);
+  }, [loaded, open.canWrite, open.loc, origin, saveProject, title, checkMedia, confirm]);
 
   const requestSave = useCallback((snapshot = false): Promise<boolean> => {
     const frame = iframeRef.current?.contentWindow;
@@ -382,11 +594,21 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         <button disabled={state === "loading" || !frameReady} onClick={openCloudPicker}><Film size={16} /> Depuis Scribe</button>
         <button disabled={state === "loading" || activeUploads.current.size > 0} title="Enregistrer maintenant" onClick={() => void requestSave()}><Save size={16} /> Enregistrer</button>
         <button disabled={state === "loading"} onClick={() => void showHistory()}><History size={16} /> Versions</button>
+        <button disabled={state === "loading" || cleaning || !!open.loc.share} title="Retirer du dossier du projet les fichiers qu'aucun média n'utilise plus" onClick={() => void cleanupOrphans()}><Eraser size={16} /> Nettoyer les médias inutilisés</button>
+        <button disabled={state === "loading" || !frameReady || packageBusy !== null} title="Exporter le projet en un seul fichier (.oreelpack), avec tous les médias" onClick={() => void exportPackage()}><Package size={16} /> Exporter le projet</button>
+        <button disabled={state === "loading" || packageBusy !== null} title="Importer un projet (.oreelpack) — le montage actuel sera remplacé" onClick={() => packageInputRef.current?.click()}><Upload size={16} /> Importer un projet</button>
       </>}
     </header>
+    <input ref={packageInputRef} type="file" accept=".oreelpack,application/octet-stream" hidden onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void importPackageFile(file); }} />
     {(message || progress !== null) && <div className="video-status" role={state === "error" ? "alert" : "status"}>
       <span>{message || "Transfert en cours…"}</span>
       {progress !== null && <><b>{progress}%</b><div className="video-status-track"><i style={{ width: `${progress}%` }} /></div></>}
+    </div>}
+    {missing.length > 0 && <div className="video-missing" role="alert">
+      <b>Média manquant — réimporte-le</b>
+      <span>{missing.slice(0, 3).map(mediaDisplayName).join(" · ")}{missing.length > 3 ? ` · +${missing.length - 3} autre(s)` : ""}</span>
+      <small>Le projet ne peut pas s'enregistrer tant qu'un média est introuvable. Réimporte-le dans OpenReel ou retire-le du montage.</small>
+      <button onClick={() => void checkMedia()}>Vérifier à nouveau</button>
     </div>}
     {!frameReady && !frameError && <div className="video-embed-loading"><LoaderCircle className="spin" size={22} />Ouverture de l’éditeur vidéo…</div>}
     {frameError && <div className="video-embed-error" role="alert"><Film size={24} /><b>OpenReel ne s’est pas chargé</b><span>{frameError}</span></div>}
@@ -434,5 +656,6 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         </div>
       </div>
     </aside>}
+    {confirmDialog}
   </section>;
 }

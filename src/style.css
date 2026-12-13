@@ -325,3 +325,24 @@ l'utilisateur, en haut à droite, avant « Déconnexion ». */
 .settings-gear:hover{color:var(--fg)}
 .settings-gear.on{color:var(--acc);border-color:var(--acc)}
 .settings-gear svg{width:18px;height:18px}
+
+/* Correctifs d'alignement (v1.1.0, déc. 2026).
+ * Roue dentée : `.app-titlebar>button` (min-height 36 px, padding 7px 13 px,
+ * spécificité 0,1,1) battait `.settings-gear` (0,1,0) — la boîte devenait
+ * rectangulaire (46 px de large), l'icône n'était plus centrée dedans et
+ * le bouton n'était pas aligné avec « Déconnexion » (36 px de haut). La
+ * règle ci-dessous, plus spécifique (0,2,1), impose un carré 36x36, sans
+ * padding, icône en bloc centrée par la grille.
+ * Recherche : `.search-box` est un <label>, et la règle globale
+ * `label{display:flex;flex-direction:column}` s'appliquait — la loupe et
+ * le champ s'empilaient (loupe en haut, placeholder en dessous). La règle
+ * ci-dessous redéclare la direction en ligne, et le champ reprend
+ * `flex:1;min-width:0;width:auto` au lieu du `width:100%` global.
+ * « Modification autorisée » : `.file-list-head` avait 4 px de padding
+ * horizontal contre 12 px pour `.file-list-columns` — même padding ici. */
+.app-titlebar>button.settings-gear{width:36px;height:36px;min-height:36px;flex:0 0 36px;padding:0;align-self:center;line-height:0}
+.app-titlebar>button.settings-gear svg{display:block;width:18px;height:18px;flex:none}
+.search-box{flex-direction:row;align-items:center;height:38px;padding:0 12px}
+.search-box svg{flex:0 0 auto;display:block}
+.search-box input{flex:1;min-width:0;width:auto;height:36px}
+.file-list-head{padding:0 12px 10px}

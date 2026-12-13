@@ -313,5 +313,15 @@ button{border-radius:10px;font-weight:600}
 .settings form label input{display:block;width:100%;max-width:420px;margin-top:4px}
 .settings .ok-msg{display:flex;align-items:center;gap:7px;color:var(--grn)}
 .settings .err{display:flex;align-items:center;gap:7px}
-.settings .changelog{white-space:pre-wrap;font:inherit;margin:0}
+.settings .changelog{margin:0}
+.settings .changelog h1{font-size:19px;margin:0 0 6px}
 .settings .changelog h2,.settings .changelog h3{margin:12px 0 4px}
+.settings .changelog ul{margin:4px 0;padding-left:20px}
+.settings .changelog li{margin:3px 0}
+.settings .changelog p{margin:6px 0}
+/* Roue dentée Paramètres (v1.1.0) : bouton icône à côté du nom de
+l'utilisateur, en haut à droite, avant « Déconnexion ». */
+.settings-gear{display:grid;place-items:center;width:32px;height:32px;padding:0;border-radius:8px;color:var(--muted)}
+.settings-gear:hover{color:var(--fg)}
+.settings-gear.on{color:var(--acc);border-color:var(--acc)}
+.settings-gear svg{width:18px;height:18px}

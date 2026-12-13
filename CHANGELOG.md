@@ -2,7 +2,7 @@
 
 ## 1.1.0
 
-- **Nouvel onglet Paramètres** : changer son mot de passe (avec vérification de l'ancien), vérifier les mises à jour, et lire ces notes de version.
+- **Paramètres** (roue dentée à côté de ton nom, en haut à droite) : changer son mot de passe (avec vérification de l'ancien), vérifier les mises à jour, et lire ces notes de version.
 - **Téléchargement en flux disque avec reprise** : les très gros fichiers (jusqu'à 110 Go) se téléchargent par morceaux de 4 Mo, avec reprise au même endroit après une coupure, sans remplir la mémoire.
 - **Ping léger du serveur** (une fois par minute) pendant une coupure : le téléchargement attend le retour du serveur au lieu d'échouer.
 - **Vérification de la taille finale** : un fichier incomplet reprend les octets manquants au lieu d'être déclaré terminé.

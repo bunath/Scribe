@@ -1,4 +1,4 @@
-// Validation du changement de mot de passe (v1.1.0, onglet Paramètres).
+// Validation du changement de mot de passe (v1.1.0, écran Paramètres).
 // Règles serveur (POST /api/me/password) : 8–256 caractères. La vérification
 // de l'ancien mot de passe se fait côté serveur (401 wrong_password).
 export const PASSWORD_MIN_LENGTH = 8;

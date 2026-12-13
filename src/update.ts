@@ -24,7 +24,7 @@ function markUpdateChecked() {
 }
 
 /** Résultat d'une vérification de mise à jour, sans installation (v1.1.0,
- *  onglet Paramètres) : à jour, nouvelle version disponible, ou vérification
+ *  écran Paramètres, roue dentée) : à jour, nouvelle version disponible, ou vérification
  *  impossible (web, dev, mise à jour désactivée, erreur réseau). */
 export type UpdateStatus =
   | { status: "up-to-date"; version: string }

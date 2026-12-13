@@ -4,12 +4,15 @@ import { A, setToken } from "./api";
 import { validatePasswordChange, PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH } from "./password-change";
 import { appVersion, checkForUpdate, checkUpdateStatus, inTauri, type UpdateStatus } from "./update";
 import { useConfirm } from "./confirm-dialog";
+import { markdownToHtml } from "./markdown";
 import changelog from "../CHANGELOG.md?raw";
 
-// Onglet Paramètres (v1.1.0) : changer son mot de passe, vérifier les mises
-// à jour, lire les notes de version. Visible pour tous les rôles.
+// Écran Paramètres (v1.1.0) : changer son mot de passe, vérifier les mises
+// à jour, lire les notes de version. Ouvert par la roue dentée à côté du
+// nom de l'utilisateur, visible pour tous les rôles.
 // Les notes de version sont lues depuis CHANGELOG.md (versionné), pas
-// codées en dur dans le composant.
+// codées en dur dans le composant ; elles sont rendues en markdown
+// (markdownToHtml), pas affichées en texte brut.
 export default function Settings() {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -96,7 +99,7 @@ export default function Settings() {
 
       <section>
         <h3>Notes de version</h3>
-        <pre className="changelog">{changelog}</pre>
+        <div className="changelog" dangerouslySetInnerHTML={{ __html: markdownToHtml(changelog) }} />
       </section>
     </div>
   );

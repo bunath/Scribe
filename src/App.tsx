@@ -220,8 +220,8 @@ export default function App() {
   if (serverStatus === "offline" && !downloadManager.hasActiveDownload()) return <div className="app"><Suspense fallback={<div className="center">Chargement de Scribe…</div>}><ServerOfflineScreen error={serverError} onRetry={retryServer} /></Suspense></div>;
 
   const tabs: [Tab, string][] = me.role === "admin"
-    ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"], ["settings", "Paramètres"]]
-    : [["me", "Mes dossiers"], ["incoming", "Partagés avec moi"], ["shared", "Tronc commun"], ["settings", "Paramètres"]];
+    ? [["corrections", "Corrections"], ["shared", "Tronc commun"], ["admin", "Administration"]]
+    : [["me", "Mes dossiers"], ["incoming", "Partagés avec moi"], ["shared", "Tronc commun"]];
   if (transfer) tabs.push(["downloads", "Téléchargements"]);
   const go = (t: Tab) => { setTab(t); setOpen(null); setResumeTarget(null); };
   const openDownloads = () => { setTab("downloads"); setOpen(null); setResumeTarget(null); };
@@ -238,6 +238,9 @@ export default function App() {
         <nav>{tabs.map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => go(k)}>{l}</button>)}</nav>
         <span className="grow" />
         <span className="muted">{me.name} · {me.sheetName}</span>
+        <button className={`settings-gear${tab === "settings" ? " on" : ""}`} onClick={() => go("settings")} aria-label="Paramètres" title="Paramètres">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+        </button>
         <button onClick={signOut}>Déconnexion</button>
       </header>}
       <main className={wordFocus ? "word-focus-main" : ""}>

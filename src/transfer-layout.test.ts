@@ -75,9 +75,38 @@ test("la modale de saisie gère vide et annulation comme le prompt natif", () =>
   assert.match(read("Files.tsx"), /disabled=\{prompting\}/, "le bouton Renommer doit être désactivé pendant la saisie");
   assert.match(read("WordCanvasEditor.tsx"), /disabled=\{prompting\}/, "le bouton Refuser doit être désactivé pendant la saisie");
 });
-// et, pendant ce temps, l'utilisateur pouvait spammer le bouton qui les
-// avait déclenchées. Toutes sont remplacées par la modale in-app
-// (useConfirm dans confirm-dialog.tsx).
+// Reprise (déc. 2026) : le navigateur redemande l'accès à chaque visite
+// si l'utilisateur a choisi « Autoriser cette fois » — les handles
+// survivent dans IndexedDB, pas les permissions (Chrome 122+ : seule
+// « Autoriser à chaque visite » persiste). Le bandeau doit le dire
+// explicitement, et un retour "prompt" (fenêtre fermée sans choisir)
+// ne doit pas basculer la reprise vers « rechoisir la source ».
+test("la reprise guide vers « Autoriser à chaque visite » et ne bascule pas en re-sélection sur un simple \"prompt\"", () => {
+  const files = read("Files.tsx");
+  assert.match(files, /Autoriser à chaque visite/, "le bandeau doit nommer « Autoriser à chaque visite »");
+  // Le texte du conseil vit dans transfer-source.ts (constante
+  // PERSISTENT_PERMISSION_HINT) et Files.tsx l'utilise.
+  assert.match(read("transfer-source.ts"), /ne vaut que pour cette visite/, "le conseil doit dire que « cette fois » ne persiste pas");
+  assert.match(read("transfer-source.ts"), /redemandera l'accès/, "le conseil doit dire que le navigateur redemandera l'accès");
+  assert.match(files, /PERSISTENT_PERMISSION_HINT/, "Files.tsx doit utiliser le conseil sur la permission persistante");
+  // Le bouton « Autoriser et reprendre » ne s'affiche que quand la source
+  // mémorisée est utilisable ; sinon on propose de rechoisir la source.
+  assert.match(files, /savedSourceUsable/, "le bandeau doit distinguer source mémorisée utilisable ou non");
+  // Un "prompt" (fenêtre fermée sans choisir) garde le bandeau de reprise,
+  // seul un refus explicite propose de rechoisir la source.
+  assert.match(files, /permission === "prompt"/, "la reprise doit traiter le retour \"prompt\" à part");
+  const resume = files.slice(files.indexOf("const resumeSavedTransfer"));
+  assert.doesNotMatch(resume.slice(0, resume.indexOf("const files = await filesFromSavedSource")), /setResumeNeedsReselect\(true\)[^}]*permission === "prompt"|permission === "prompt"[^}]*setResumeNeedsReselect\(true\)/, "un retour \"prompt\" ne doit pas proposer de rechoisir la source");
+});
+
+// Dans Tauri, le sélecteur persistant est désactivé : la WebView Chromium
+// expose showDirectoryPicker et affiche la fenêtre native de permission
+// du navigateur, sans réglage « à chaque visite » côté Tauri.
+test("le sélecteur persistant est désactivé dans Tauri", () => {
+  const source = read("transfer-source.ts");
+  assert.match(source, /__TAURI_INTERNALS__/, "transfer-source doit détecter Tauri");
+  assert.match(source, /supportsPersistentFilePicker[\s\S]*inTauri|inTauri[\s\S]*supportsPersistent/, "le sélecteur persistant doit tenir compte de Tauri");
+});
 test("aucun confirm() natif ne subsiste dans le front", () => {
   const offenders = [];
   for (const file of srcFiles()) {

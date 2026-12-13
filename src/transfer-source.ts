@@ -49,8 +49,24 @@ function db(): Promise<IDBDatabase> {
   });
 }
 
-export const supportsPersistentFilePicker = () => !!(window as PickerWindow).showOpenFilePicker && typeof indexedDB !== "undefined";
-export const supportsPersistentFolderPicker = () => !!(window as PickerWindow).showDirectoryPicker && typeof indexedDB !== "undefined";
+export const inTauriApp = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+// Permission d'accès aux fichiers (déc. 2026) : les handles survivent
+// dans IndexedDB, pas leurs permissions. Chrome 122+ affiche une fenêtre
+// à trois choix quand on redemande l'accès à un handle mémorisé :
+// « Autoriser cette fois » ne vaut que pour la session en cours,
+// « Autoriser à chaque visite » persiste jusqu'à révocation, et les apps
+// installées conservent l'accès automatiquement. Sans « à chaque visite »,
+// queryPermission() retombe à "prompt" à chaque nouvelle visite et le
+// navigateur redemande l'accès — ce n'est pas un bug de l'app, c'est le
+// modèle de permission du navigateur. On ne demande donc jamais
+// l'autorisation au chargement (geste utilisateur requis), seulement
+// sur le clic « Autoriser et reprendre », et le bandeau dit explicitement
+// de choisir « Autoriser à chaque visite ».
+export const PERSISTENT_PERMISSION_HINT = "Dans la fenêtre du navigateur, choisis « Autoriser à chaque visite » : « Autoriser cette fois » ne vaut que pour cette visite, le navigateur redemandera l'accès à la prochaine ouverture.";
+
+export const supportsPersistentFilePicker = () => !inTauriApp() && !!(window as PickerWindow).showOpenFilePicker && typeof indexedDB !== "undefined";
+export const supportsPersistentFolderPicker = () => !inTauriApp() && !!(window as PickerWindow).showDirectoryPicker && typeof indexedDB !== "undefined";
 
 /**
  * Collecte les fichiers de chaque handle, un par un : avant, un seul fichier
@@ -192,6 +208,10 @@ export async function forgetSavedSource(id: string) {
 
 async function permissionOf(handle: SavedFileHandle | SavedDirectoryHandle, request: boolean): Promise<Permission> {
   try {
+    // Mode "read" seulement : l'import ne fait que lire les fichiers, on
+    // ne demande jamais plus que le besoin réel. Un retour "prompt" (la
+    // fenêtre a été fermée sans choisir) n'est ni un accord ni un refus :
+    // on le renvoie tel quel, l'appelant garde le bandeau de reprise.
     // Une vérification d'accès qui ne répond jamais (handle mort) ne doit pas
     // bloquer la vérification des autres handles : délai de 10 s, puis on
     // retombe sur l'état prudent (refusé si on demandait, à confirmer sinon).

@@ -25,6 +25,7 @@ table{width:100%;border-collapse:collapse}td{padding:8px 10px;border-bottom:1px 
 .confirm-box h2{margin:0;font-size:17px}
 .confirm-box p{margin:0;white-space:pre-line;line-height:1.55}
 .confirm-box button.danger{background:var(--red);border-color:var(--red);color:#fff}
+.confirm-box textarea{width:100%;min-height:80px;resize:vertical;font:inherit}
 .list{max-height:200px;overflow:auto;display:flex;flex-direction:column;gap:4px;border:1px solid var(--line);border-radius:6px;padding:8px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row input{flex:1;min-width:160px}
 .editor{display:flex;flex-direction:column;position:relative;height:100%}

@@ -38,7 +38,43 @@ test("le chemin long du fichier courant est tronqué avec le chemin complet en t
   assert.match(details, /<b title=\{transfer\.name\}>/, "le nom du fichier courant doit porter title={transfer.name}");
 });
 
-// Bug 2 (déc. 2026) : les confirm() natives mettaient du temps à s'ouvrir
+// Bug 2 suite (déc. 2026) : « tous les popups » — les 2 prompt() natifs
+// restants (renommer dans Files.tsx, motif de refus dans
+// WordCanvasEditor.tsx) sont remplacés par une modale de saisie in-app
+// (usePrompt dans confirm-dialog.tsx). Objectif : zéro popup natif
+// (confirm / prompt / alert) dans le front.
+test("aucun prompt() ni alert() natif ne subsiste dans le front", () => {
+  const offenders = [];
+  for (const file of srcFiles()) {
+    const content = read(file);
+    // Appels natifs : prompt("…") / alert("…"). Les usages du hook sont
+    // `prompt({ title, … })` — ils ne doivent pas être comptés ici. La
+    // chaîne "prompt" de Files.tsx (permission de la source mémorisée)
+    // n'est pas un appel et n'est pas comptée non plus.
+    const hits = [...content.matchAll(/(?<![A-Za-z0-9_$.])(?:prompt|alert)\s*\(\s*["'`]/g)];
+    if (hits.length) offenders.push(`${file} (${hits.length})`);
+  }
+  assert.deepEqual(offenders, [], `popup natif encore présent : ${offenders.join(", ")}`);
+  assert.match(read("confirm-dialog.tsx"), /export function usePrompt/, "confirm-dialog.tsx doit exposer usePrompt");
+  for (const file of ["Files.tsx", "WordCanvasEditor.tsx"]) {
+    assert.match(read(file), /usePrompt/, `${file} doit utiliser la modale de saisie in-app`);
+  }
+});
+
+test("la modale de saisie gère vide et annulation comme le prompt natif", () => {
+  const dialog = read("confirm-dialog.tsx");
+  // Annuler (Échap / clic dehors) résout à null, comme prompt() natif.
+  assert.match(dialog, /resolve\(null\)/, "annuler la saisie doit résoudre à null");
+  // Le renommage refuse une valeur vide ou inchangée (l'ancien code
+  // faisait `if (n && n !== path)`) ; le motif de refus, facultatif,
+  // autorise le vide (l'ancien code envoyait alors "").
+  assert.match(dialog, /allowEmpty/, "la modale doit distinguer valeur vide autorisée ou non");
+  assert.match(read("Files.tsx"), /prompt\(\{[^}]*initialValue: path/, "le renommage doit pré-remplir le chemin actuel");
+  assert.match(read("WordCanvasEditor.tsx"), /allowEmpty: true/, "le motif de refus doit autoriser le champ vide");
+  // Le bouton qui a déclenché la saisie est désactivé tant qu'elle est ouverte.
+  assert.match(read("Files.tsx"), /disabled=\{prompting\}/, "le bouton Renommer doit être désactivé pendant la saisie");
+  assert.match(read("WordCanvasEditor.tsx"), /disabled=\{prompting\}/, "le bouton Refuser doit être désactivé pendant la saisie");
+});
 // et, pendant ce temps, l'utilisateur pouvait spammer le bouton qui les
 // avait déclenchées. Toutes sont remplacées par la modale in-app
 // (useConfirm dans confirm-dialog.tsx).

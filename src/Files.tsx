@@ -10,7 +10,7 @@ import { beginTransfer, clearTransfer, getTransferSnapshot, isTransferFileComple
 import { filesFromSavedSource, forgetSavedSource, getSavedSource, pickFiles, pickFolder, sourcePermission, supportsPersistentFilePicker, supportsPersistentFolderPicker, type SavedSource } from "./transfer-source";
 import { formatSkippedNotice } from "./transfer-errors";
 import { describeFolderSizeError } from "./folder-size-error";
-import { useConfirm } from "./confirm-dialog";
+import { useConfirm, usePrompt } from "./confirm-dialog";
 
 type ImportProgress = { index: number; total: number; name: string; phase: string; percent: number | null; bytesDone: number; totalBytes: number; error?: string };
 type CreateKind = "document" | "folder" | null;
@@ -44,6 +44,9 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
   // les boutons d'import et de reprise sont désactivés, avec un loader —
   // plus de double-clic pendant que la confirmation s'ouvre.
   const { confirm, dialog, confirming } = useConfirm();
+  // Modale de saisie in-app (remplace window.prompt, déc. 2026) : le
+  // bouton « Renommer » est désactivé tant qu'elle est ouverte.
+  const { prompt, dialog: promptDialog, prompting } = usePrompt();
   const [uploading, setUploading] = useState(false);
   const [folderSizes, setFolderSizes] = useState<Record<string, { size: number; files: number }>>({});
   const [folderSizeLoading, setFolderSizeLoading] = useState<Record<string, boolean>>({});
@@ -468,7 +471,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
                 <summary aria-label={`Actions pour ${prettyName(entry.name)}`} title="Autres actions"><MoreHorizontal size={19} /></summary>
                 <div className="file-action-popover">
                   {shareable && <button onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); setSharing(path); }}><Share2 size={15} />Partager</button>}
-                  {canWrite && <button onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); const n = prompt("Nouveau nom ou chemin", path); if (n && n !== path) void run(() => A.move({ scope, path }, n)); }}>↗ Renommer</button>}
+                  {canWrite && <button disabled={prompting} onClick={async (e) => { e.currentTarget.closest("details")?.removeAttribute("open"); const n = await prompt({ title: "Renommer", message: "Nouveau nom ou chemin", initialValue: path, confirmLabel: "Renommer" }); if (n && n !== path) void run(() => A.move({ scope, path }, n)); }}>↗ Renommer</button>}
                   {canWrite && <button className="delete-action" onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); void removeEntry(entry, path); }}><Trash2 size={15} />Supprimer</button>}
                 </div>
               </details>}
@@ -488,6 +491,7 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
         <div className="create-modal-actions"><button onClick={() => setCreateKind(null)}>Annuler</button><button className="primary" disabled={!createName.trim()} onClick={() => void create()}>{createKind === "folder" ? "Créer le dossier" : "Créer et ouvrir"}</button></div>
       </div></div>}
       {dialog}
+      {promptDialog}
     </section>
   </div>;
 }

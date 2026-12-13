@@ -4,7 +4,7 @@ import { WordCanvas, type EditorHandle } from "@forevka/wordcanvas";
 import { diffWords } from "diff";
 import { A, type Correction, type Me, type PresenceInfo, type PresenceUser, type ScribeErrorDetails, type Version } from "./api";
 import ShareDialog from "./ShareDialog";
-import { useConfirm } from "./confirm-dialog";
+import { useConfirm, usePrompt } from "./confirm-dialog";
 import type { Open } from "./App";
 import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
 import { docxToWordDocument } from "./word-document";
@@ -106,6 +106,9 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [sentToTeacher, setSentToTeacher] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const { confirm, dialog, confirming } = useConfirm();
+  // Modale de saisie in-app (remplace window.prompt, déc. 2026) : le
+  // bouton « Refuser » est désactivé tant qu'elle est ouverte.
+  const { prompt, dialog: promptDialog, prompting } = usePrompt();
   // Collaboration (issue #4) : verrou d'édition à bail, présence, conflit explicite.
   const baseMtime = useRef<number | null>(null);
   const holdsLock = useRef(false);
@@ -351,7 +354,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const rejectSubmission = async () => {
     try {
       if (!correctionId.current || !correction) return;
-      const comment = prompt("Motif du refus (facultatif, renvoyé à l’élève) :");
+      const comment = await prompt({ title: "Refuser cette soumission ?", message: "Motif du refus (facultatif, renvoyé à l’élève) :", initialValue: "", confirmLabel: "Refuser", allowEmpty: true, multiline: true });
       if (comment === null) return;
       await A.rejectCorrection(correctionId.current, comment);
       setCorrection({ ...correction, status: "rejected", ...(comment ? { comment } : {}) });
@@ -400,6 +403,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
 
   return <section className="canvas-word-editor">
     {dialog}
+    {promptDialog}
     <div className="canvas-word-topbar">
       <button onClick={async () => { if (editable && !conflictRef.current && state !== "saved" && state !== "loading" && !await save()) return; onClose(); }}><ArrowLeft size={17} /> Retour</button>
       <div className="canvas-word-title"><span className="word-file-mark">W</span><div><b>{title}</b><small>{corrector ? "Correction enseignant · DOCX" : editable ? "Document DOCX · WordScribe" : "Lecture seule · DOCX"}{open.ownerName ? ` · partagé par ${open.ownerName}` : ""}</small></div></div>
@@ -437,7 +441,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
         {correction.status === "pending" && <button onClick={() => setShowDiff((value) => !value)}>{showDiff ? "Masquer le détail" : "Voir les changements"}</button>}
         {!corrector && me.role === "user" && correction.status === "pending" && correctionId.current && <button className="primary" onClick={async () => { try { const corrected = JSON.parse(correction.corrected); await runtime.current?.handle.setDocument(corrected); const current = runtime.current; if (!current) throw new Error("Éditeur indisponible"); if (isWordDocx(open.name)) await A.acceptCorrection(correctionId.current!, await current.editor.exportDocx()); else await A.acceptCorrection(correctionId.current!); baseline.current = JSON.stringify(current.handle.getDocument()); setCorrection({ ...correction, status: "accepted" }); setShowDiff(false); setMessage("Correction acceptée ✓"); } catch (e) { setMessage((e as Error).message); } }}>Accepter la correction</button>}
         {!corrector && me.role === "user" && correction.status === "rejected" && <button className="primary" onClick={() => void sendForCorrection()}>Renvoyer en correction</button>}
-        {corrector && (correction.status === "submitted" || correction.status === "pending") && <button onClick={() => void rejectSubmission()}>Refuser</button>}
+        {corrector && (correction.status === "submitted" || correction.status === "pending") && <button disabled={prompting} onClick={() => void rejectSubmission()}>Refuser</button>}
       </div>
     </div>}
     {showDiff && correction?.status === "pending" && <pre className="word-diff-panel">{correctionDiff}</pre>}

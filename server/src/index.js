@@ -1042,6 +1042,10 @@ app.put("/api/admin/settings", auth, adminOnly, wrap(async (req, res) => {
   req.me.meta.teacherEmail = String(req.body.teacherEmail || ""); await saveMeta(req.me.sheet, req.me.meta); res.json({ ok: true });
 }));
 app.get("/api/health", wrap(async (_q, r) => { await pool.query("SELECT 1 FROM scribe_workspaces LIMIT 1"); r.json({ ok: true }); }));
+// HEAD explicite pour le ping léger du téléchargement (déc. 2026, voir
+// src/server-ping.ts) : le front vérifie que le serveur répond sans
+// télécharger aucune donnée — pas de corps, juste le statut 200.
+app.head("/api/health", wrap(async (_q, r) => { await pool.query("SELECT 1 FROM scribe_workspaces LIMIT 1"); r.status(200).end(); }));
 
 // Route API inconnue (ex. serveur plus ancien que le front) : erreur JSON explicite
 // au lieu de la page HTML 404 d'Express, que le front ne peut qu'afficher comme « Erreur 404 ».

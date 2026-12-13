@@ -272,3 +272,110 @@ test("annulation pendant l'attente entre deux tentatives : rejet immédiat, pas 
   await assert.rejects(promise, /interrompu/i);
   assert.ok(Date.now() - startedAt < 1500, `annulation rapide, mesuré ${Date.now() - startedAt} ms`);
 });
+
+test("coupure serveur en cours de morceau : ping léger, reprise sans brûler les tentatives", { timeout: 15000 }, async () => {
+  const server = makeFakeServer();
+  // Le serveur tombe après le 1er morceau : les requêtes suivantes n'ont
+  // plus de réponse du tout (TypeError, comme un serveur arrêté ou un
+  // tunnel coupé — le navigateur, lui, reste « en ligne »).
+  let serverDown = false;
+  let rangeCalls = 0;
+  const origFetch = server.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (init.method !== "HEAD" && serverDown) throw new TypeError("Failed to fetch");
+    const res = await origFetch(url, init);
+    if (init.method !== "HEAD" && res.status === 206) {
+      rangeCalls += 1;
+      if (rangeCalls === 1) serverDown = true;
+    }
+    return res;
+  };
+  // Le ping échoue 2 fois (serveur toujours coupé) puis réussit : c'est le
+  // signal de reprise, pas un nouvel essai de téléchargement.
+  let pingCalls = 0;
+  const pingServer = async () => {
+    pingCalls += 1;
+    if (pingCalls >= 3) serverDown = false;
+    return pingCalls >= 3;
+  };
+  const unreachableSeconds = [];
+  let backCalls = 0;
+  const { sink, writes } = makeCountingSink();
+  const result = await downloadStreamed("https://exemple/fichier.bin?ticket=ticket-1", sink, {
+    refreshUrl: async () => server.refreshUrl(),
+    pingServer,
+    serverPingIntervalMs: 2000,
+    serverPingCountdownMs: 1000,
+    onServerUnreachable: (secondsLeft) => unreachableSeconds.push(secondsLeft),
+    onServerBack: () => { backCalls += 1; },
+  });
+  assert.equal(result.bytesDone, CONTENT.length);
+  assert.equal(result.totalBytes, CONTENT.length);
+  assert.deepEqual(new Uint8Array(await sink.toBlob().arrayBuffer()), CONTENT);
+  // Chaque morceau n'a été demandé qu'une fois au serveur : la tentative
+  // en coupure n'a jamais atteint le serveur, et la reprise n'a rien
+  // re-téléchargé (pas de 5 tentatives brûlées comme avant).
+  const ranges = server.requests.filter((r) => r.range).map((r) => r.range);
+  assert.deepEqual(ranges, ["bytes=0-4194303", "bytes=4194304-8388607", "bytes=8388608-9999999"]);
+  assert.ok(writes.every((n) => n <= CHUNK), "mémoire toujours bornée à un morceau");
+  // Le ping a bien servi de détecteur de retour : 2 échecs puis 1 succès,
+  // avec un compte à rebours (2 s puis 1 s) entre les deux premiers pings.
+  assert.equal(pingCalls, 3);
+  assert.deepEqual(unreachableSeconds, [2, 1, 2, 1], "compte à rebours avant chaque nouveau ping");
+  assert.equal(backCalls, 1, "reprise annoncée une seule fois");
+});
+
+test("coupure serveur dès le HEAD initial : attend le retour puis démarre", { timeout: 15000 }, async () => {
+  const server = makeFakeServer();
+  let serverDown = true;
+  globalThis.fetch = async (url, init = {}) => {
+    if (serverDown) throw new TypeError("Failed to fetch");
+    return server.fetch(url, init);
+  };
+  let pingCalls = 0;
+  const { sink } = makeCountingSink();
+  const result = await downloadStreamed("https://exemple/fichier.bin?ticket=ticket-1", sink, {
+    refreshUrl: async () => server.refreshUrl(),
+    pingServer: async () => { pingCalls += 1; if (pingCalls >= 2) serverDown = false; return pingCalls >= 2; },
+    serverPingIntervalMs: 1000,
+    serverPingCountdownMs: 500,
+  });
+  assert.equal(pingCalls, 2);
+  assert.equal(result.bytesDone, CONTENT.length);
+  assert.deepEqual(new Uint8Array(await sink.toBlob().arrayBuffer()), CONTENT);
+});
+
+test("sans ping configuré : l'ancien comportement est conservé (5 tentatives puis échec)", { timeout: 15000 }, async () => {
+  // HEAD OK (taille connue), mais chaque morceau échoue sans réponse.
+  let chunkCalls = 0;
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "HEAD") return new Response(null, { status: 200, headers: { "content-length": String(CONTENT.length) } });
+    chunkCalls += 1;
+    throw new TypeError("Failed to fetch");
+  };
+  const { sink } = makeCountingSink();
+  await assert.rejects(
+    downloadStreamed("https://exemple/fichier.bin?ticket=ticket-1", sink, { maxAttempts: 5 }),
+    /Failed to fetch/,
+  );
+  assert.equal(chunkCalls, 5, "5 tentatives de morceau, pas de ping, pas d'attente d'une minute");
+});
+
+test("annulation pendant l'attente du ping serveur : rejet immédiat", { timeout: 8000 }, async () => {
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "HEAD") return new Response(null, { status: 200, headers: { "content-length": "1000" } });
+    throw new TypeError("Failed to fetch");
+  };
+  const { sink } = makeCountingSink();
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const promise = downloadStreamed("https://exemple/fichier.bin?ticket=ticket-1", sink, {
+    signal: controller.signal,
+    pingServer: async () => false,
+    serverPingIntervalMs: 60_000,
+    serverPingCountdownMs: 1000,
+  });
+  setTimeout(() => controller.abort(), 150);
+  await assert.rejects(promise, /interrompu/i);
+  assert.ok(Date.now() - startedAt < 3000, `annulation rapide, mesuré ${Date.now() - startedAt} ms`);
+});

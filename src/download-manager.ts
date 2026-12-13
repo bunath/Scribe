@@ -48,6 +48,13 @@ export type DownloadSessionState = {
   /** Phase lisible : « Téléchargement… », « Connexion perdue — reprise automatique… », … */
   phase: string;
   error: string;
+  /**
+   * Coupure serveur (déc. 2026) : secondes restantes jusqu'au prochain
+   * ping du serveur, null quand le serveur répond. Vit dans la session
+   * (pas dans le Viewer) pour survivre à un démontage / remontage pendant
+   * la coupure, comme la progression et l'accusé.
+   */
+  serverWaitSeconds: number | null;
   receipt: DownloadReceipt | null;
 };
 
@@ -55,6 +62,8 @@ export type DownloadSession = {
   get state(): DownloadSessionState;
   setProgress(progress: { bytesDone: number; totalBytes: number | null; bytesPerSecond?: number | null; phase?: string }): void;
   setPhase(phase: string): void;
+  /** Met à jour le compte à rebours d'attente du serveur (null = serveur joignable). */
+  setServerWait(secondsLeft: number | null): void;
   registerController(controller: AbortController): void;
   fail(message: string): void;
   complete(receipt: Omit<DownloadReceipt, "name" | "at"> & { name?: string }): void;
@@ -107,6 +116,16 @@ export function createDownloadManager(): DownloadManager {
       entry.state = { ...entry.state, phase };
       emit(id);
     },
+    setServerWait(secondsLeft) {
+      const entry = sessions.get(id);
+      if (!entry || entry.state.status !== "downloading") return;
+      entry.state = {
+        ...entry.state,
+        serverWaitSeconds: secondsLeft,
+        phase: secondsLeft === null ? entry.state.phase : `Serveur injoignable — nouvelle tentative dans ${secondsLeft} s`,
+      };
+      emit(id);
+    },
     registerController(controller) {
       const entry = sessions.get(id);
       if (entry) entry.controller = controller;
@@ -114,7 +133,7 @@ export function createDownloadManager(): DownloadManager {
     fail(message) {
       const entry = sessions.get(id);
       if (!entry) return;
-      entry.state = { ...entry.state, status: "error", phase: "Échec du téléchargement", error: message };
+      entry.state = { ...entry.state, status: "error", phase: "Échec du téléchargement", error: message, serverWaitSeconds: null };
       emit(id);
     },
     complete(receipt) {
@@ -125,6 +144,7 @@ export function createDownloadManager(): DownloadManager {
         status: "complete",
         phase: "Téléchargement terminé",
         error: "",
+        serverWaitSeconds: null,
         receipt: { name: receipt.name ?? entry.state.name, size: receipt.size, at: Date.now(), verified: receipt.verified, expectedSize: receipt.expectedSize, actualSize: receipt.actualSize },
       };
       emit(id);
@@ -133,7 +153,7 @@ export function createDownloadManager(): DownloadManager {
       const entry = sessions.get(id);
       if (!entry) return;
       entry.controller?.abort();
-      entry.state = { ...entry.state, status: "cancelled", phase: "Téléchargement annulé", error: "" };
+      entry.state = { ...entry.state, status: "cancelled", phase: "Téléchargement annulé", error: "", serverWaitSeconds: null };
       emit(id);
     },
   });
@@ -146,7 +166,7 @@ export function createDownloadManager(): DownloadManager {
       // sur le même fichier après un remontage du Viewer.
       if (existing && existing.state.status === "downloading") return existing.session;
       const entry: { state: DownloadSessionState; controller: AbortController | null; session: DownloadSession } = {
-        state: { id, name, status: "downloading", bytesDone: 0, totalBytes: null, percent: null, bytesPerSecond: null, phase: "Téléchargement…", error: "", receipt: null },
+        state: { id, name, status: "downloading", bytesDone: 0, totalBytes: null, percent: null, bytesPerSecond: null, phase: "Téléchargement…", error: "", serverWaitSeconds: null, receipt: null },
         controller: null,
         session: null as unknown as DownloadSession,
       };

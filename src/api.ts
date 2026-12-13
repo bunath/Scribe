@@ -1,5 +1,5 @@
 import { withTimeout } from "./transfer-timeout";
-import { createMemorySink, downloadStreamed } from "./file-download";
+import { createMemorySink, downloadStreamed, type StreamedDownloadOptions } from "./file-download";
 
 // Client Scribe : l'adresse du serveur vient de la configuration de publication, jamais de l'écran de connexion.
 export type Me = { sheet: string; id: string; role: "admin" | "user"; name: string; sheetName: string; mustReset: boolean };
@@ -34,7 +34,11 @@ declare global { interface Window { SCRIBE_CONFIG?: { api: string } } }
  * aucun moyen de choisir un autre serveur.
  */
 export const apiBase = () => {
-  if (import.meta.env.DEV && import.meta.env.VITE_SCRIBE_API) return import.meta.env.VITE_SCRIBE_API.replace(/\/+$/, "");
+  // `import.meta.env` n'existe que sous Vite (dev et build) : sous tsx
+  // (tests front) il est indéfini — on retombe alors sur la config
+  // publique ou l'adresse de production, comme en build.
+  const env = (import.meta as { env?: { DEV?: boolean; VITE_SCRIBE_API?: string } }).env;
+  if (env?.DEV && env.VITE_SCRIBE_API) return env.VITE_SCRIBE_API.replace(/\/+$/, "");
   return (window.SCRIBE_CONFIG?.api || PRODUCTION_API).replace(/\/+$/, "");
 };
 let token = sessionStorage.getItem("scribe_token") || localStorage.getItem("scribe_token") || "";
@@ -231,6 +235,16 @@ export type DownloadResumableOptions = {
    * arrête le téléchargement avec une erreur claire.
    */
   refreshUrl?: () => Promise<string>;
+  /**
+   * Coupure serveur (déc. 2026) : ping léger et compte à rebours, comme
+   * pour le flux disque (voir StreamedDownloadOptions dans
+   * file-download.ts). `healthUrl` est fournie par downloadResumable.
+   */
+  pingServer?: StreamedDownloadOptions["pingServer"];
+  serverPingIntervalMs?: StreamedDownloadOptions["serverPingIntervalMs"];
+  serverPingCountdownMs?: StreamedDownloadOptions["serverPingCountdownMs"];
+  onServerUnreachable?: StreamedDownloadOptions["onServerUnreachable"];
+  onServerBack?: StreamedDownloadOptions["onServerBack"];
 };
 
 /**
@@ -265,6 +279,17 @@ export async function downloadResumable(
   await downloadStreamed(url, sink, {
     ...options,
     signal,
+    // Coupure serveur (déc. 2026, voir server-ping.ts) : comme pour le
+    // flux disque, on attend le retour du serveur par ping léger au lieu
+    // de brûler les tentatives de morceau — mais seulement si l'appelant
+    // a branché l'attente (callbacks ou ping injecté) : sans interface
+    // pour afficher « nouvelle tentative dans X s », un HEAD qui ne
+    // répond jamais doit rester une erreur bornée, pas une attente sans
+    // fin. Le Viewer branche les deux chemins (flux disque et repli).
+    ...(options.pingServer || options.onServerUnreachable || options.onServerBack
+      || options.serverPingIntervalMs !== undefined || options.serverPingCountdownMs !== undefined
+      ? { healthUrl: `${apiBase()}/health` }
+      : {}),
     onProgress: (progress) => {
       if (progress.percent !== null) onProgress?.(progress.percent);
     },

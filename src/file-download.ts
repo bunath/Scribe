@@ -1,4 +1,11 @@
 import { abortError, readBodyStreaming, throwIfAborted, withTimeout } from "./transfer-timeout";
+import {
+  SERVER_PING_COUNTDOWN_MS,
+  SERVER_PING_INTERVAL_MS,
+  isServerUnreachableError,
+  pingServerHealth,
+  waitForServerBack,
+} from "./server-ping";
 
 /**
  * Téléchargement de très gros fichiers (jusqu'à 110 Go, déc. 2026).
@@ -76,6 +83,32 @@ export type StreamedDownloadOptions = {
   signal?: AbortSignal;
   /** Horloge injectable (tests) ; Date.now par défaut. */
   now?: () => number;
+  /**
+   * URL du health check du serveur (ex. `${apiBase()}/health`) : quand
+   * elle est fournie, une coupure serveur n'épuise plus les tentatives
+   * de morceau — le téléchargement attend le retour du serveur en le
+   * pinguant (HEAD /health, une fois par minute, voir server-ping.ts)
+   * puis reprend au même offset. Sans elle, l'ancien comportement est
+   * conservé (réessais du morceau, puis échec).
+   */
+  healthUrl?: string;
+  /**
+   * Ping injectable (tests) : remplace le ping par défaut sur `healthUrl`.
+   * Il ne sert qu'à détecter le retour du serveur, jamais à télécharger.
+   */
+  pingServer?: () => Promise<boolean>;
+  /** Délai entre deux pings pendant une coupure (60 s par défaut). */
+  serverPingIntervalMs?: number;
+  /** Pas du compte à rebours affiché entre deux pings (1 s par défaut). */
+  serverPingCountdownMs?: number;
+  /**
+   * Appelée chaque seconde pendant l'attente du serveur, avec les
+   * secondes restantes jusqu'au prochain ping — c'est elle qui alimente
+   * l'affichage « Serveur injoignable — nouvelle tentative dans X s ».
+   */
+  onServerUnreachable?: (secondsLeft: number) => void;
+  /** Appelée quand le ping réussit, juste avant la reprise du téléchargement. */
+  onServerBack?: () => void;
   /**
    * Attente du retour du réseau, appelée quand le navigateur est hors
    * ligne (déc. 2026, bug d'interface après reprise réseau) : par défaut,
@@ -215,6 +248,14 @@ export function createFileSink(writable: FileSystemWritableFileStream): Download
  *   lieu de brûler ses tentatives — une coupure ne vaut plus un échec
  *   définitif. L'attente entre deux tentatives est interruptible : cliquer
  *   Annuler pendant cette attente rejette tout de suite.
+ * - Coupure serveur (déc. 2026, voir server-ping.ts) : quand le serveur
+ *   ne répond plus du tout alors que le navigateur reste « en ligne »
+ *   (serveur arrêté, tunnel coupé), le téléchargement n'essaie plus de
+ *   re-télécharger le morceau en boucle — il attend le retour du serveur
+ *   en le pinguant (HEAD /health, une fois par minute, timeout 5 s) et
+ *   reprend au même offset dès le premier ping réussi, sans brûler ses
+ *   tentatives. Nécessite `healthUrl` (ou `pingServer` en test) ; sans
+ *   ping configuré, l'ancien comportement est conservé.
  * - Vérification finale : cette fonction garantit les octets *reçus*
  *   (chaque morceau est contrôlé en longueur), mais pas les octets *écrits*
  *   sur le disque — c'est l'appelant qui compare la taille du fichier
@@ -306,33 +347,68 @@ export async function downloadStreamed(
   /** Hors ligne : on attend le retour du réseau, sans brûler de tentative. */
   const waitIfOffline = async () => { if (isOffline()) await waitForOnline(signal); };
 
+  /**
+   * Ping léger du serveur (HEAD /health) : par défaut sur `healthUrl`,
+   * ou le ping injecté (tests). Sans aucun des deux, pas d'attente par
+   * ping — l'ancien comportement (réessais puis échec) est conservé.
+   */
+  const ping = options.pingServer
+    ?? (options.healthUrl ? () => pingServerHealth({ url: options.healthUrl as string, signal }) : null);
+  /**
+   * Coupure serveur : on attend le retour du serveur par ping (une fois
+   * par minute) au lieu de retenter le téléchargement en boucle. Résout
+   * dès le premier ping réussi ; l'annulation rejette immédiatement.
+   */
+  const waitForServer = async (): Promise<void> => {
+    if (!ping) return;
+    await waitForServerBack({
+      ping,
+      intervalMs: options.serverPingIntervalMs ?? SERVER_PING_INTERVAL_MS,
+      countdownMs: options.serverPingCountdownMs ?? SERVER_PING_COUNTDOWN_MS,
+      onCountdown: options.onServerUnreachable,
+      signal,
+    });
+    options.onServerBack?.();
+  };
+
   // --- Taille du fichier (HEAD) : un 401 ici renouvelle le ticket et réessaie. ---
   await waitIfOffline();
-  try {
-    let head = await withTimeout(
-      fetch(currentUrl, { method: "HEAD", signal }),
-      headTimeoutMs,
-      "Le serveur ne répond pas pendant le téléchargement.",
-      signal,
-    );
-    if (head.status === 401 && options.refreshUrl) {
-      await refresh();
-      head = await withTimeout(
+  for (;;) {
+    try {
+      let head = await withTimeout(
         fetch(currentUrl, { method: "HEAD", signal }),
         headTimeoutMs,
         "Le serveur ne répond pas pendant le téléchargement.",
         signal,
       );
+      if (head.status === 401 && options.refreshUrl) {
+        await refresh();
+        head = await withTimeout(
+          fetch(currentUrl, { method: "HEAD", signal }),
+          headTimeoutMs,
+          "Le serveur ne répond pas pendant le téléchargement.",
+          signal,
+        );
+      }
+      if (head.ok) {
+        const length = Number(head.headers.get("content-length"));
+        if (Number.isSafeInteger(length) && length >= 0) size = length;
+      }
+      break;
+    } catch (e) {
+      // HEAD sans réponse ou annulé : l'annulation se propage, sinon la taille
+      // reste inconnue et on tente quand même le téléchargement simple.
+      if ((e as Error).name === "AbortError") throw e;
+      // Coupure serveur avant même le premier octet : on attend le retour
+      // du serveur par ping, puis on refait le HEAD — le téléchargement
+      // n'a pas commencé, rien n'est perdu ni brûlé.
+      if (isServerUnreachableError(e) && ping) {
+        await waitForServer();
+        continue;
+      }
+      if (e instanceof Error && /ne répond pas/.test(e.message)) throw e;
+      break;
     }
-    if (head.ok) {
-      const length = Number(head.headers.get("content-length"));
-      if (Number.isSafeInteger(length) && length >= 0) size = length;
-    }
-  } catch (e) {
-    // HEAD sans réponse ou annulé : l'annulation se propage, sinon la taille
-    // reste inconnue et on tente quand même le téléchargement simple.
-    if ((e as Error).name === "AbortError") throw e;
-    if (e instanceof Error && /ne répond pas/.test(e.message)) throw e;
   }
   failIfAborted();
 
@@ -368,6 +444,16 @@ export async function downloadStreamed(
         return { bytesDone, totalBytes: null };
       } catch (e) {
         failIfAborted();
+        if (isServerUnreachableError(e) && ping) {
+          // Coupure serveur : on attend son retour par ping léger (une
+          // fois par minute) au lieu de retenter le téléchargement — la
+          // coupure ne brûle pas les tentatives, et la reprise repart du
+          // même offset sans rien re-télécharger.
+          await waitForServer();
+          try { await sink.seek(startOffset); } catch { /* le puits ne permet pas de revenir en arrière */ }
+          attempt = 0;
+          continue;
+        }
         if (isNonRetryable(e) || ++attempt >= maxAttempts) throw e;
         try { await sink.seek(startOffset); } catch { /* le puits ne permet pas de revenir en arrière */ }
         await retryDelay(attempt);
@@ -423,6 +509,17 @@ export async function downloadStreamed(
         break;
       } catch (e) {
         failIfAborted();
+        if (isServerUnreachableError(e) && ping) {
+          // Coupure serveur : on attend son retour par ping léger (une
+          // fois par minute) au lieu de retenter le morceau — la coupure
+          // ne brûle pas les tentatives, et la reprise repart du même
+          // offset sans rien re-télécharger.
+          await waitForServer();
+          try { await sink.seek(chunkStart); } catch { /* le puits ne permet pas de revenir en arrière */ }
+          bytesDone = chunkStart;
+          attempt = 0;
+          continue;
+        }
         if (isNonRetryable(e) || ++attempt >= maxAttempts) {
           // Échec définitif du morceau : on retire la queue partielle non
           // validée, pour que le fichier ne garde que les octets validés

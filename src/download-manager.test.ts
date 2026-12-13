@@ -57,3 +57,21 @@ test("hasActiveDownload : vrai tant qu'un téléchargement tourne, faux ensuite"
   session.complete({ size: 5, verified: false, expectedSize: null, actualSize: 5 });
   assert.equal(manager.hasActiveDownload(), false);
 });
+
+test("attente du serveur : le compte à rebours survit au remontage, puis se réinitialise", () => {
+  const manager = createDownloadManager();
+  const session = manager.start("dl:me:/d.bin", "d.bin");
+  assert.equal(manager.get("dl:me:/d.bin").serverWaitSeconds, null);
+  // Le Viewer démonté puis remonté retrouve le compte à rebours en cours.
+  session.setServerWait(42);
+  let seen = null;
+  const unsubscribe = manager.subscribe("dl:me:/d.bin", (state) => { seen = state; });
+  assert.equal(seen.serverWaitSeconds, 42);
+  session.setServerWait(null);
+  assert.equal(seen.serverWaitSeconds, null);
+  // Fin du téléchargement (succès ou échec) : plus d'attente affichée.
+  session.setServerWait(17);
+  session.complete({ size: 10_000_000, verified: false, expectedSize: null, actualSize: null });
+  assert.equal(manager.get("dl:me:/d.bin").serverWaitSeconds, null);
+  unsubscribe();
+});

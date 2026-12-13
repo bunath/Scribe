@@ -95,6 +95,20 @@ async function makeSheet(B, sheet, studentName) {
 }
 
 
+test("santé : HEAD /api/health répond 200 sans corps (ping léger du téléchargement)", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  try {
+    // Le ping du téléchargement (déc. 2026) utilise HEAD : il ne doit
+    // télécharger aucune donnée, juste prouver que le serveur répond.
+    const head = await fetch(B + "/health", { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "", "aucun corps sur HEAD");
+    const get = await fetch(B + "/health");
+    assert.equal(get.status, 200);
+    assert.deepEqual(await get.json(), { ok: true });
+  } finally { srv.close(); }
+});
+
 test("parcours complet : espace, 1re connexion, mot de passe, fichiers, correction", async () => {
   const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
   const j = async (m, u, body, tok, raw) => {

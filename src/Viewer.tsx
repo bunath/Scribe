@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import { A } from "./api";
+import { A, apiBase } from "./api";
 import type { Open } from "./App";
 import { download, ext, fmtDate, fmtSize } from "./util";
 import { createFileSink, downloadStreamed, isOffline, pickSaveFile, supportsStreamingDownload, type DownloadProgressInfo } from "./file-download";
@@ -24,6 +24,11 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
   // Reprise réseau (déc. 2026) : l'interface affichait une progression
   // figée sans dire que le réseau était coupé. On l'indique explicitement.
   const [networkOffline, setNetworkOffline] = useState(() => isOffline());
+  // Coupure serveur (déc. 2026) : secondes restantes jusqu'au prochain
+  // ping du serveur — null quand le serveur répond. Le compte à rebours
+  // vit aussi dans la session (download-manager) pour survivre au
+  // remontage du Viewer pendant la coupure.
+  const [serverWaitSeconds, setServerWaitSeconds] = useState<number | null>(null);
   // Téléchargement interrompu précédemment : son fichier partiel est sur le
   // disque, reprenable là où il s'était arrêté (voir download-resume.ts).
   const [pendingDownload, setPendingDownload] = useState<PendingDownload | null>(null);
@@ -42,12 +47,13 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
       const existing = downloadManager.get(downloadId);
       if (existing) {
         setDownloadProgress({ bytesDone: existing.bytesDone, totalBytes: existing.totalBytes, percent: existing.percent, bytesPerSecond: existing.bytesPerSecond });
+        setServerWaitSeconds(existing.serverWaitSeconds);
         if (existing.error) setDownloadError(existing.error);
       }
       return;
     }
     const session = downloadManager.start(downloadId, open.name);
-    setDownloadError(""); setDownloadNotice(""); setReceipt(null);
+    setDownloadError(""); setDownloadNotice(""); setReceipt(null); setServerWaitSeconds(null);
     // Avant, le téléchargement n'avait ni signal d'annulation ni bouton
     // Annuler : un téléchargement calé ne pouvait pas être arrêté.
     const controller = new AbortController(); downloadAbort.current = controller;
@@ -85,6 +91,19 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
             refreshUrl,
             startOffset: resumeFrom?.bytesDone ?? 0,
             signal: controller.signal,
+            // Coupure serveur (déc. 2026, voir server-ping.ts) : au lieu
+            // de retenter le morceau en boucle, le téléchargement attend
+            // le retour du serveur en le pinguant (HEAD /health, une fois
+            // par minute) et reprend tout seul dès le premier ping réussi.
+            healthUrl: `${apiBase()}/health`,
+            onServerUnreachable: (secondsLeft) => {
+              session.setServerWait(secondsLeft);
+              setServerWaitSeconds(secondsLeft);
+            },
+            onServerBack: () => {
+              session.setServerWait(null);
+              setServerWaitSeconds(null);
+            },
             onProgress: (progress) => {
               setDownloadProgress(progress);
               session.setProgress({ bytesDone: progress.bytesDone, totalBytes: progress.totalBytes, bytesPerSecond: progress.bytesPerSecond });
@@ -142,7 +161,11 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
         // Pour les très gros fichiers, ça peut échouer par manque de mémoire.
         setDownloadNotice("Ce navigateur ne permet pas l'écriture directe sur le disque : le téléchargement passe par la mémoire — pour un très gros fichier, il peut échouer par manque de mémoire.");
         started = true;
-        const blob = await A.downloadResumable(startUrl, (percent) => setDownloadProgress((current) => ({ bytesDone: current?.bytesDone ?? 0, totalBytes: current?.totalBytes ?? null, percent, bytesPerSecond: null })), controller.signal, { refreshUrl });
+        const blob = await A.downloadResumable(startUrl, (percent) => setDownloadProgress((current) => ({ bytesDone: current?.bytesDone ?? 0, totalBytes: current?.totalBytes ?? null, percent, bytesPerSecond: null })), controller.signal, {
+          refreshUrl,
+          onServerUnreachable: (secondsLeft) => { session.setServerWait(secondsLeft); setServerWaitSeconds(secondsLeft); },
+          onServerBack: () => { session.setServerWait(null); setServerWaitSeconds(null); },
+        });
         // Vérification finale aussi dans le repli mémoire : la taille du
         // Blob est comparée à la taille attendue (file-info du serveur),
         // quand elle est connue.
@@ -212,6 +235,7 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
     const unsubscribe = downloadManager.subscribe(id, (state) => {
       if (state.status === "downloading") {
         setDownloadProgress({ bytesDone: state.bytesDone, totalBytes: state.totalBytes, percent: state.percent, bytesPerSecond: state.bytesPerSecond });
+        setServerWaitSeconds(state.serverWaitSeconds);
       } else if (state.status === "complete" && state.receipt) {
         setDownloadProgress(null);
         setReceipt({ name: state.receipt.name, size: state.receipt.size, at: state.receipt.at, verification: state.receipt.verified ? `Taille vérifiée : ${state.receipt.actualSize} octets, exactement la taille attendue.` : "Taille attendue inconnue : vérification impossible." });
@@ -253,9 +277,10 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
     <div className="viewer">
       <div className="bar"><button onClick={onClose}>← Retour</button><b>{open.name}</b><span className="grow" />
         {downloadError && <span className="err">{downloadError}</span>}{downloadProgress !== null
-          ? <><button disabled>{networkOffline ? "Connexion perdue — reprise automatique…" : `Téléchargement… ${downloadLabel}`}</button><button onClick={cancelDownload}>Annuler</button></>
+          ? <><button disabled>{serverWaitSeconds !== null ? `Serveur injoignable — nouvelle tentative dans ${serverWaitSeconds} s` : networkOffline ? "Connexion perdue — reprise automatique…" : `Téléchargement… ${downloadLabel}`}</button><button onClick={cancelDownload}>Annuler</button></>
           : <button onClick={() => void downloadFile()}>Télécharger</button>}</div>
       {networkOffline && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Connexion perdue</b><small>Le réseau est coupé — le téléchargement attend son retour et reprendra automatiquement là où il s'était arrêté, sans rien re-télécharger. Ne ferme pas l'onglet si tu peux l'éviter.</small></span></div>}
+      {serverWaitSeconds !== null && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Serveur injoignable</b><small>{`Le serveur Scribe ne répond plus — le téléchargement attend son retour et reprendra automatiquement là où il s'était arrêté, sans rien re-télécharger. Nouvelle tentative dans ${serverWaitSeconds} s.`}</small></span></div>}
       {pendingDownload && downloadProgress === null && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Téléchargement interrompu</b><small>{`« ${pendingDownload.name} » — ${fmtSize(pendingDownload.bytesDone)}${pendingDownload.size !== null ? ` / ${fmtSize(pendingDownload.size)}` : ""} déjà téléchargés. Reprends là où il s'était arrêté, sans rien re-télécharger.`}</small></span><button onClick={() => void downloadFile(pendingDownload)}>Reprendre</button><button aria-label="Abandonner ce téléchargement" title="Abandonner ce téléchargement" onClick={() => void abandonPendingDownload()}><X size={15} /></button></div>}
       {receipt && <div className="workspace-alert success" role="status">Téléchargement terminé ✓ — {receipt.name} · {fmtSize(receipt.size)} · {fmtDate(receipt.at)}<small>{receipt.verification}</small><button aria-label="Fermer l’accusé de réception" onClick={() => setReceipt(null)}><X size={15} /></button></div>}
       {downloadNotice && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Information</b><small>{downloadNotice}</small></span><button aria-label="Fermer" onClick={() => setDownloadNotice("")}><X size={15} /></button></div>}

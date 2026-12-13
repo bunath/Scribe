@@ -301,6 +301,10 @@ export const A = {
   },
   login: (sheet: string, user: string, secret: string) => call<{ token: string; mustReset: boolean; role: string }>("POST", "/login", { sheet, user, secret }),
   password: (newPassword: string) => call("POST", "/password", { newPassword }),
+  /** Changer son mot de passe (v1.1.0) : vérifie l'ancien côté serveur et
+   *  renvoie un nouveau token — le changement invalide le token courant
+   *  (authVersion), le front doit stocker celui-ci aussitôt. */
+  changePassword: (currentPassword: string, newPassword: string) => call<{ ok: boolean; token: string }>("POST", "/me/password", { currentPassword, newPassword }),
   me: () => call<Me>("GET", "/me", undefined, undefined, 4_000),
   users: () => call<{ id: string; name: string }[]>("GET", "/users"),
   ls: (l: Loc) => call<{ entries: Entry[]; canWrite: boolean }>("GET", `/ls?${qs(l)}`),

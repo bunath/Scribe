@@ -219,3 +219,56 @@ test("downloadResumable accepte refreshUrl : le Blob final reste identique", { t
   });
   assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), CONTENT);
 });
+
+test("reprise réseau : le téléchargement attend le retour du réseau au lieu de brûler ses tentatives", { timeout: 8000 }, async () => {
+  // Le réseau tombe pendant le 1er morceau, puis revient : le téléchargement
+  // doit attendre (sans consommer ses 5 tentatives) puis terminer.
+  const server = makeFakeServer();
+  let calls = 0;
+  let onlineWaitCalls = 0;
+  let releaseOnline;
+  const onlineGate = new Promise((resolve) => { releaseOnline = resolve; });
+  const prevNavigator = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      calls += 1;
+      if (init.method === "HEAD") return server.fetch(url, init);
+      if (calls <= 2) throw new TypeError("Failed to fetch");
+      return server.fetch(url, init);
+    };
+    const { sink } = makeCountingSink();
+    const done = downloadStreamed("https://exemple/fichier.bin?ticket=ticket-1", sink, {
+      maxAttempts: 5,
+      waitForOnline: async () => { onlineWaitCalls += 1; await onlineGate; },
+    });
+    // Le 1er morceau échoue, puis le délai entre tentatives (800 ms) passe :
+    // c'est seulement ensuite que le téléchargement attend le réseau.
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.ok(onlineWaitCalls >= 1, "le téléchargement a attendu le retour du réseau");
+    releaseOnline();
+    const result = await done;
+    assert.equal(result.bytesDone, CONTENT.length);
+    assert.deepEqual(new Uint8Array(await sink.toBlob().arrayBuffer()), CONTENT);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+  }
+});
+
+test("annulation pendant l'attente entre deux tentatives : rejet immédiat, pas d'attente du délai", { timeout: 8000 }, async () => {
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "HEAD") return new Response(null, { status: 200, headers: { "content-length": "1000" } });
+    throw new TypeError("Failed to fetch");
+  };
+  const { sink } = makeCountingSink();
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const promise = downloadStreamed("https://exemple/fichier.bin?ticket=ticket-1", sink, {
+    signal: controller.signal, maxAttempts: 5, chunkTimeoutMs: 5_000,
+  });
+  // Annuler 100 ms après le premier échec : le délai entre tentatives est
+  // de 800 ms, le rejet doit arriver bien avant la fin de ce délai.
+  setTimeout(() => controller.abort(), 150);
+  await assert.rejects(promise, /interrompu/i);
+  assert.ok(Date.now() - startedAt < 1500, `annulation rapide, mesuré ${Date.now() - startedAt} ms`);
+});

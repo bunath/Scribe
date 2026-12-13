@@ -76,6 +76,13 @@ export type StreamedDownloadOptions = {
   signal?: AbortSignal;
   /** Horloge injectable (tests) ; Date.now par défaut. */
   now?: () => number;
+  /**
+   * Attente du retour du réseau, appelée quand le navigateur est hors
+   * ligne (déc. 2026, bug d'interface après reprise réseau) : par défaut,
+   * attend l'événement `online` de la fenêtre. Injectable en test.
+   * Sans elle, le téléchargement attend quand même le retour du réseau.
+   */
+  waitForOnline?: (signal?: AbortSignal | null) => Promise<void>;
 };
 
 export type StreamedDownloadResult = { bytesDone: number; totalBytes: number | null };
@@ -83,6 +90,54 @@ export type StreamedDownloadResult = { bytesDone: number; totalBytes: number | n
 /** Erreur définitive d'un morceau : réessayer ne changera rien, on arrête tout de suite. */
 function nonRetryable(message: string): Error {
   return Object.assign(new Error(message), { nonRetryable: true });
+}
+
+/** Le navigateur est-il hors ligne (false aussi quand on ne sait pas) ? */
+export function isOffline(): boolean {
+  return typeof navigator !== "undefined" && (navigator as { onLine?: boolean }).onLine === false;
+}
+
+/**
+ * Attend le retour du réseau (événement `online`, avec un contrôle
+ * périodique en secours si l'événement est raté). L'annulation rejette
+ * immédiatement. Utilisée quand le navigateur est hors ligne : le
+ * téléchargement *attend* au lieu de brûler ses tentatives de réessai
+ * (avant, 5 échecs pendant une coupure = échec définitif, alors que le
+ * réseau revenait quelques secondes plus tard).
+ */
+export async function defaultWaitForOnline(signal?: AbortSignal | null): Promise<void> {
+  if (!isOffline()) return;
+  await new Promise<void>((resolve, reject) => {
+    const target = (typeof window !== "undefined" && typeof window.addEventListener === "function"
+      ? window
+      : globalThis) as unknown as { addEventListener?: (type: string, listener: () => void) => void; removeEventListener?: (type: string, listener: () => void) => void };
+    const interval = setInterval(() => { if (!isOffline()) done(); }, 1000);
+    const done = () => {
+      clearInterval(interval);
+      target.removeEventListener?.("online", onOnline);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onOnline = () => done();
+    const onAbort = () => {
+      clearInterval(interval);
+      target.removeEventListener?.("online", onOnline);
+      reject(abortError("Téléchargement interrompu"));
+    };
+    if (!target.addEventListener) { clearInterval(interval); resolve(); return; }
+    target.addEventListener("online", onOnline);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Attente bornée entre deux tentatives, interruptible par l'annulation. */
+export function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError("Téléchargement interrompu"));
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(abortError("Téléchargement interrompu")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -155,6 +210,15 @@ export function createFileSink(writable: FileSystemWritableFileStream): Download
  * - Annulation : le signal rejette immédiatement avec une AbortError ; le
  *   puits n'est ni fermé ni abandonné par cette fonction — c'est l'appelant
  *   qui décide (fermer pour conserver, abandonner pour supprimer le partiel).
+ * - Reprise réseau (déc. 2026) : quand le navigateur est hors ligne, le
+ *   téléchargement *attend* le retour du réseau (événement `online`) au
+ *   lieu de brûler ses tentatives — une coupure ne vaut plus un échec
+ *   définitif. L'attente entre deux tentatives est interruptible : cliquer
+ *   Annuler pendant cette attente rejette tout de suite.
+ * - Vérification finale : cette fonction garantit les octets *reçus*
+ *   (chaque morceau est contrôlé en longueur), mais pas les octets *écrits*
+ *   sur le disque — c'est l'appelant qui compare la taille du fichier
+ *   final avec la taille attendue (voir download-verification.ts).
  */
 export async function downloadStreamed(
   url: string,
@@ -237,9 +301,13 @@ export async function downloadStreamed(
     }
   };
 
-  const retryDelay = (attempt: number) => new Promise((resolve) => setTimeout(resolve, Math.min(5000, attempt * 800)));
+  const retryDelay = (attempt: number) => sleepAbortable(Math.min(5000, attempt * 800), signal);
+  const waitForOnline = options.waitForOnline ?? defaultWaitForOnline;
+  /** Hors ligne : on attend le retour du réseau, sans brûler de tentative. */
+  const waitIfOffline = async () => { if (isOffline()) await waitForOnline(signal); };
 
   // --- Taille du fichier (HEAD) : un 401 ici renouvelle le ticket et réessaie. ---
+  await waitIfOffline();
   try {
     let head = await withTimeout(
       fetch(currentUrl, { method: "HEAD", signal }),
@@ -282,6 +350,7 @@ export async function downloadStreamed(
     for (;;) {
       try {
         failIfAborted();
+        await waitIfOffline();
         await refreshIfStale();
         const res = await fetchBounded(currentUrl, {});
         if (res.status === 401) {
@@ -317,6 +386,7 @@ export async function downloadStreamed(
     for (;;) {
       try {
         failIfAborted();
+        await waitIfOffline();
         await refreshIfStale();
         const res = await fetchBounded(currentUrl, { headers: { Range: `bytes=${offset}-${end - 1}` } });
         if (res.status === 401) {

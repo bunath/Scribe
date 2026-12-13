@@ -3,8 +3,10 @@ import { X } from "lucide-react";
 import { A } from "./api";
 import type { Open } from "./App";
 import { download, ext, fmtDate, fmtSize } from "./util";
-import { createFileSink, downloadStreamed, pickSaveFile, supportsStreamingDownload, type DownloadProgressInfo } from "./file-download";
+import { createFileSink, downloadStreamed, isOffline, pickSaveFile, supportsStreamingDownload, type DownloadProgressInfo } from "./file-download";
 import { getDownloadStore, pendingDownloadId, type PendingDownload } from "./download-resume";
+import { downloadManager } from "./download-manager";
+import { verifyDownloadSize } from "./download-verification";
 
 const VideoJsPlayerView = lazy(() => import("./VideoJsPlayer"));
 const PdfJsViewer = lazy(() => import("./PdfJsViewer"));
@@ -16,9 +18,12 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
   const [mediaError, setMediaError] = useState("");
   const [text, setText] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressInfo | null>(null);
-  const [receipt, setReceipt] = useState<{ name: string; size: number; at: number } | null>(null);
+  const [receipt, setReceipt] = useState<{ name: string; size: number; at: number; verification: string } | null>(null);
   const [downloadError, setDownloadError] = useState("");
   const [downloadNotice, setDownloadNotice] = useState("");
+  // Reprise réseau (déc. 2026) : l'interface affichait une progression
+  // figée sans dire que le réseau était coupé. On l'indique explicitement.
+  const [networkOffline, setNetworkOffline] = useState(() => isOffline());
   // Téléchargement interrompu précédemment : son fichier partiel est sur le
   // disque, reprenable là où il s'était arrêté (voir download-resume.ts).
   const [pendingDownload, setPendingDownload] = useState<PendingDownload | null>(null);
@@ -26,10 +31,27 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
   const downloadAbort = useRef<AbortController | null>(null);
   const downloadFile = async (resumeFrom?: PendingDownload) => {
     if (downloadProgress !== null) return;
+    // Bug d'interface après reprise réseau (déc. 2026) : le Viewer démonté
+    // par l'écran hors ligne se remontait neuf pendant que l'ancien
+    // téléchargement écrivait toujours dans le même fichier — deux
+    // écrivains, progression qui se bat. Le gestionnaire (download-manager)
+    // survit au démontage : si une session est déjà active pour ce fichier,
+    // on s'y réattache au lieu de relancer un second téléchargement.
+    const downloadId = pendingDownloadId(open.loc, open.name);
+    if (downloadManager.isActive(downloadId)) {
+      const existing = downloadManager.get(downloadId);
+      if (existing) {
+        setDownloadProgress({ bytesDone: existing.bytesDone, totalBytes: existing.totalBytes, percent: existing.percent, bytesPerSecond: existing.bytesPerSecond });
+        if (existing.error) setDownloadError(existing.error);
+      }
+      return;
+    }
+    const session = downloadManager.start(downloadId, open.name);
     setDownloadError(""); setDownloadNotice(""); setReceipt(null);
     // Avant, le téléchargement n'avait ni signal d'annulation ni bouton
     // Annuler : un téléchargement calé ne pouvait pas être arrêté.
     const controller = new AbortController(); downloadAbort.current = controller;
+    session.registerController(controller);
     // Le ticket média (15 min) est demandé frais au départ et renouvelé en
     // cours de route : un téléchargement de 110 Go ne doit pas expirer.
     const refreshUrl = () => A.fileUrl(open.loc);
@@ -65,22 +87,39 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
             signal: controller.signal,
             onProgress: (progress) => {
               setDownloadProgress(progress);
+              session.setProgress({ bytesDone: progress.bytesDone, totalBytes: progress.totalBytes, bytesPerSecond: progress.bytesPerSecond });
               latestBytes = progress.bytesDone;
               latestTotal = progress.totalBytes;
               void savePending();
             },
           });
           await sink.close();
+          // Vérification finale de taille (déc. 2026) : les morceaux reçus
+          // étaient contrôlés, mais pas le fichier écrit sur le disque.
+          // On mesure le fichier final et on le compare à la taille
+          // attendue : en cas d'écart, PAS d'accusé de réception — le
+          // fichier partiel est conservé et la reprise ne redemande que
+          // les octets manquants.
+          const finalFile = await handle.getFile();
+          const verification = verifyDownloadSize(result.totalBytes, finalFile.size);
+          if (verification.verified && !verification.ok) {
+            await ignoreStoreError(downloadStore.current.save({ id: pendingId, loc: open.loc, name: open.name, size: latestTotal, bytesDone: finalFile.size, savedAt: Date.now(), handle }));
+            setPendingDownload({ id: pendingId, loc: open.loc, name: open.name, size: latestTotal, bytesDone: finalFile.size, savedAt: Date.now(), handle });
+            session.fail(verification.message);
+            throw new Error(verification.message);
+          }
           await ignoreStoreError(downloadStore.current.remove(pendingId));
           setPendingDownload(null);
           // Accusé de réception : le fichier a été entièrement reçu puis remis au navigateur.
-          setReceipt({ name: open.name, size: result.bytesDone, at: Date.now() });
+          session.complete({ size: result.bytesDone, verified: verification.verified, expectedSize: verification.expectedSize, actualSize: verification.actualSize });
+          setReceipt({ name: open.name, size: result.bytesDone, at: Date.now(), verification: verification.message });
         } catch (err) {
           if ((err as Error).name === "AbortError") {
             // Annulation : on abandonne le fichier partiel.
             try { await sink.abort(); } catch { /* flux déjà fermé */ }
             await ignoreStoreError(downloadStore.current.remove(pendingId));
             setPendingDownload(null);
+            session.cancel();
             setDownloadNotice("Téléchargement annulé — le fichier partiel a été abandonné.");
           } else {
             // Échec réseau ou serveur : on garde le fichier partiel et sa
@@ -104,9 +143,20 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
         setDownloadNotice("Ce navigateur ne permet pas l'écriture directe sur le disque : le téléchargement passe par la mémoire — pour un très gros fichier, il peut échouer par manque de mémoire.");
         started = true;
         const blob = await A.downloadResumable(startUrl, (percent) => setDownloadProgress((current) => ({ bytesDone: current?.bytesDone ?? 0, totalBytes: current?.totalBytes ?? null, percent, bytesPerSecond: null })), controller.signal, { refreshUrl });
+        // Vérification finale aussi dans le repli mémoire : la taille du
+        // Blob est comparée à la taille attendue (file-info du serveur),
+        // quand elle est connue.
+        let blobTotal: number | null = null;
+        try { blobTotal = (await A.fileInfo(open.loc)).size ?? null; } catch { /* taille inconnue : pas de vérification */ }
+        const blobVerification = verifyDownloadSize(blobTotal, blob.size);
+        if (blobVerification.verified && !blobVerification.ok) {
+          session.fail(blobVerification.message);
+          throw new Error(blobVerification.message);
+        }
         download(open.name, blob, "application/octet-stream");
         // Accusé de réception : le fichier a été entièrement reçu puis remis au navigateur.
-        setReceipt({ name: open.name, size: blob.size, at: Date.now() });
+        session.complete({ size: blob.size, verified: blobVerification.verified, expectedSize: blobVerification.expectedSize, actualSize: blobVerification.actualSize });
+        setReceipt({ name: open.name, size: blob.size, at: Date.now(), verification: blobVerification.message });
       }
     } catch (err) {
       // Annulation du sélecteur de fichier avant le départ : silence.
@@ -117,13 +167,19 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
         await ignoreStoreError(downloadStore.current.remove(pendingDownloadId(open.loc, open.name)));
         setPendingDownload(null);
       }
+      // L'erreur est conservée dans la session : un remontage du Viewer
+      // (après reprise réseau) la retrouve au lieu d'un état vide.
+      downloadManager.get(downloadId)?.status === "downloading" && session.fail((err as Error).message);
       setDownloadError((err as Error).message);
     } finally {
       downloadAbort.current = null;
       setDownloadProgress(null);
     }
   };
-  const cancelDownload = () => { downloadAbort.current?.abort(); };
+  const cancelDownload = () => {
+    downloadManager.cancel(pendingDownloadId(open.loc, open.name));
+    downloadAbort.current?.abort();
+  };
   const abandonPendingDownload = async () => {
     if (!pendingDownload) return;
     await downloadStore.current.remove(pendingDownload.id);
@@ -135,9 +191,38 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
   useEffect(() => {
     let live = true;
     setUrl(""); setMediaError(""); setReceipt(null); setDownloadError("");
-    A.fileUrl(open.loc).then((u) => { if (live) setUrl(u); })
+    const loadUrl = () => A.fileUrl(open.loc).then((u) => { if (live) { setUrl(u); setMediaError(""); } })
       .catch((err) => { if (live) setMediaError((err as Error).message); });
-    return () => { live = false; };
+    void loadUrl();
+    // Après une reprise réseau, le ticket d'aperçu (15 min) peut être
+    // périmé : on redemande une URL fraîche au retour du réseau, sinon
+    // l'aperçu restait en erreur alors que le téléchargement, lui, avait
+    // un ticket renouvelé.
+    const onOnline = () => { setNetworkOffline(false); void loadUrl(); };
+    const onOffline = () => setNetworkOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => { live = false; window.removeEventListener("online", onOnline); window.removeEventListener("offline", onOffline); };
+  }, [locKey]);
+  // Réattachement à une session en cours (déc. 2026) : si le Viewer a été
+  // démonté pendant une coupure réseau puis remonté, on retrouve la
+  // progression, l'erreur ou l'accusé de la session — pas un état vide.
+  useEffect(() => {
+    const id = pendingDownloadId(open.loc, open.name);
+    const unsubscribe = downloadManager.subscribe(id, (state) => {
+      if (state.status === "downloading") {
+        setDownloadProgress({ bytesDone: state.bytesDone, totalBytes: state.totalBytes, percent: state.percent, bytesPerSecond: state.bytesPerSecond });
+      } else if (state.status === "complete" && state.receipt) {
+        setDownloadProgress(null);
+        setReceipt({ name: state.receipt.name, size: state.receipt.size, at: state.receipt.at, verification: state.receipt.verified ? `Taille vérifiée : ${state.receipt.actualSize} octets, exactement la taille attendue.` : "Taille attendue inconnue : vérification impossible." });
+      } else if (state.status === "error") {
+        setDownloadProgress(null);
+        if (state.error) setDownloadError(state.error);
+      } else {
+        setDownloadProgress(null);
+      }
+    });
+    return unsubscribe;
   }, [locKey]);
   useEffect(() => {
     let live = true;
@@ -168,10 +253,11 @@ export default function Viewer({ open, onClose }: { open: Open; onClose: () => v
     <div className="viewer">
       <div className="bar"><button onClick={onClose}>← Retour</button><b>{open.name}</b><span className="grow" />
         {downloadError && <span className="err">{downloadError}</span>}{downloadProgress !== null
-          ? <><button disabled>{`Téléchargement… ${downloadLabel}`}</button><button onClick={cancelDownload}>Annuler</button></>
+          ? <><button disabled>{networkOffline ? "Connexion perdue — reprise automatique…" : `Téléchargement… ${downloadLabel}`}</button><button onClick={cancelDownload}>Annuler</button></>
           : <button onClick={() => void downloadFile()}>Télécharger</button>}</div>
+      {networkOffline && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Connexion perdue</b><small>Le réseau est coupé — le téléchargement attend son retour et reprendra automatiquement là où il s'était arrêté, sans rien re-télécharger. Ne ferme pas l'onglet si tu peux l'éviter.</small></span></div>}
       {pendingDownload && downloadProgress === null && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Téléchargement interrompu</b><small>{`« ${pendingDownload.name} » — ${fmtSize(pendingDownload.bytesDone)}${pendingDownload.size !== null ? ` / ${fmtSize(pendingDownload.size)}` : ""} déjà téléchargés. Reprends là où il s'était arrêté, sans rien re-télécharger.`}</small></span><button onClick={() => void downloadFile(pendingDownload)}>Reprendre</button><button aria-label="Abandonner ce téléchargement" title="Abandonner ce téléchargement" onClick={() => void abandonPendingDownload()}><X size={15} /></button></div>}
-      {receipt && <div className="workspace-alert success" role="status">Téléchargement terminé ✓ — {receipt.name} · {fmtSize(receipt.size)} · {fmtDate(receipt.at)}<button aria-label="Fermer l’accusé de réception" onClick={() => setReceipt(null)}><X size={15} /></button></div>}
+      {receipt && <div className="workspace-alert success" role="status">Téléchargement terminé ✓ — {receipt.name} · {fmtSize(receipt.size)} · {fmtDate(receipt.at)}<small>{receipt.verification}</small><button aria-label="Fermer l’accusé de réception" onClick={() => setReceipt(null)}><X size={15} /></button></div>}
       {downloadNotice && <div className="workspace-alert transfer-recovery-banner" role="status"><span><b>Information</b><small>{downloadNotice}</small></span><button aria-label="Fermer" onClick={() => setDownloadNotice("")}><X size={15} /></button></div>}
       {downloadError && <div className="workspace-alert error" role="alert">{downloadError}<button aria-label="Fermer l’erreur" onClick={() => setDownloadError("")}><X size={15} /></button></div>}
 

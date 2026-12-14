@@ -7,7 +7,7 @@ import ShareDialog from "./ShareDialog";
 import { useConfirm, usePrompt } from "./confirm-dialog";
 import type { Open } from "./App";
 import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
-import { docxToWordDocument } from "./word-document";
+import { docxToWordDocument, withWordTimeout } from "./word-document";
 
 type State = "loading" | "saved" | "dirty" | "saving" | "error";
 type SaveConflict = { kind: "locked" | "conflict"; holderName?: string; currentMtime?: number } | null;
@@ -66,7 +66,7 @@ function WordPreview({ serialized, label }: { serialized: string; label: string 
         view: { toolbar: false, outline: false, statusBar: false, ruler: false, verticalRuler: false, zoom: 0.62 },
       });
       const instance = editor;
-      void instance.whenReady().then((handle) => handle.setDocument(data as Parameters<EditorHandle["setDocument"]>[0]))
+      void withWordTimeout(instance.whenReady(), "demarrage").then((handle) => handle.setDocument(data as Parameters<EditorHandle["setDocument"]>[0]))
         .then(() => { if (active) setStatus("ready"); })
         .catch(() => { if (active) setStatus("error"); });
     } catch { setStatus("error"); }
@@ -240,7 +240,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
           onLoadProgress: (progress) => { if (active) setLoadProgress(Math.round(progress.percent * 100)); },
           view: { toolbar: true, outline: true, statusBar: true, exportPdf: true, exportDocx: true },
         });
-        const handle = await mounted.whenReady();
+        const handle = await withWordTimeout(mounted.whenReady(), "demarrage");
         if (isWordDocx(open.name) && !correctionPending) {
           await mounted.openDocx(await A.readBytes(open.loc));
         } else {

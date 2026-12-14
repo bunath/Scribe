@@ -7,7 +7,7 @@ import ShareDialog from "./ShareDialog";
 import { useConfirm, usePrompt } from "./confirm-dialog";
 import type { Open } from "./App";
 import { docTitle, download, esc, fmtDate, fmtSize, isWordDocx } from "./util";
-import { docxToWordDocument, withWordTimeout } from "./word-document";
+import { docxToWordDocument, enrichDemarrageTimeout, withWordTimeout } from "./word-document";
 
 type State = "loading" | "saved" | "dirty" | "saving" | "error";
 type SaveConflict = { kind: "locked" | "conflict"; holderName?: string; currentMtime?: number } | null;
@@ -96,6 +96,9 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
   const [state, setState] = useState<State>("loading");
   const [message, setMessage] = useState("");
   const [loadProgress, setLoadProgress] = useState(0);
+  // Dernière progression rapportée par l'éditeur : la fermeture de l'effet
+  // voit un état périmé, la ref garde la valeur à jour pour le message d'erreur.
+  const loadProgressRef = useRef(0);
   const [versions, setVersions] = useState<Version[] | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [historyCurrent, setHistoryCurrent] = useState("");
@@ -237,7 +240,12 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
           readonly: !editable || !!lockedByName,
           fonts: wordCanvasFonts(),
           overrideDefaultStyles: { fontFamily: "Comic Sans MS", fontSizePx: 16 },
-          onLoadProgress: (progress) => { if (active) setLoadProgress(Math.round(progress.percent * 100)); },
+          onLoadProgress: (progress) => {
+            if (active) {
+              loadProgressRef.current = Math.round(progress.percent * 100);
+              setLoadProgress(loadProgressRef.current);
+            }
+          },
           view: { toolbar: true, outline: true, statusBar: true, exportPdf: true, exportDocx: true },
         });
         const handle = await withWordTimeout(mounted.whenReady(), "demarrage");
@@ -277,7 +285,7 @@ export default function WordCanvasEditor({ me, open, onClose }: { me: Me; open: 
             }
           }).catch(() => { /* réseau coupé : le verrou expirera côté serveur, la sauvegarde reste gardée par la version */ });
         }, 10_000);
-      } catch (e) { if (active) { setState("error"); setMessage((e as Error).message); } }
+      } catch (e) { if (active) { setState("error"); setMessage(enrichDemarrageTimeout(e, loadProgressRef.current).message); } }
     })();
     return () => {
       active = false; window.clearTimeout(timer.current); window.clearInterval(beat);

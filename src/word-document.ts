@@ -34,6 +34,27 @@ export function withWordTimeout<T>(promise: Promise<T>, step: WordStep, ms: numb
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** Précise où le démarrage a calé, à partir de la progression rapportée par
+ * l'éditeur (0 % : le fichier de l'éditeur n'a pas pu se charger ; 15 % : le
+ * fichier est chargé, le montage n'a pas abouti ; au-delà : les polices). */
+export function demarrageTimeoutMessage(progressPercent: number): string {
+  const detail = progressPercent <= 0
+    ? "le fichier de l'éditeur n'a pas pu se charger"
+    : progressPercent <= 15
+      ? "le fichier de l'éditeur est chargé, mais il ne finit pas de démarrer"
+      : "le chargement des polices de l'éditeur n'a pas abouti";
+  return `${WORD_TIMEOUT_MESSAGES.demarrage} (Chargement bloqué à ${progressPercent} % : ${detail}.)`;
+}
+
+/** Enrichit un délai de démarrage dépassé avec la progression atteinte ; les
+ * autres erreurs passent telles quelles. */
+export function enrichDemarrageTimeout(error: unknown, progressPercent: number): Error {
+  if (error instanceof WordTimeoutError && error.step === "demarrage") {
+    return new Error(demarrageTimeoutMessage(progressPercent));
+  }
+  return error as Error;
+}
+
 export async function createBlankWordDocument(): Promise<string> {
   const { DocumentBuilder } = await withWordTimeout(import("@forevka/wordcanvas/builder"), "import");
   return JSON.stringify(DocumentBuilder.create().paragraph("", { fontFamily: "Comic Sans MS" }).build());
@@ -73,9 +94,19 @@ export async function docxToWordDocument(file: File | ArrayBuffer): Promise<stri
     overflow: "hidden", opacity: "0", pointerEvents: "none",
   });
   document.body.append(host);
-  const editor = new WordCanvas({ container: host, view: { toolbar: false, outline: false, statusBar: false } });
+  let progress = 0;
+  const editor = new WordCanvas({
+    container: host,
+    view: { toolbar: false, outline: false, statusBar: false },
+    onLoadProgress: (p) => { progress = Math.round(p.percent * 100); },
+  });
   try {
-    const handle = await withWordTimeout(editor.whenReady(), "demarrage");
+    let handle;
+    try {
+      handle = await withWordTimeout(editor.whenReady(), "demarrage");
+    } catch (e) {
+      throw enrichDemarrageTimeout(e, progress);
+    }
     await withWordTimeout(editor.openDocx(file), "document");
     return JSON.stringify(handle.getDocument());
   } finally {
@@ -93,9 +124,19 @@ export async function wordDocumentToDocx(serialized: string): Promise<Blob> {
     overflow: "hidden", opacity: "0", pointerEvents: "none",
   });
   document.body.append(host);
-  const editor = new WordCanvas({ container: host, view: { toolbar: false, outline: false, statusBar: false } });
+  let progress = 0;
+  const editor = new WordCanvas({
+    container: host,
+    view: { toolbar: false, outline: false, statusBar: false },
+    onLoadProgress: (p) => { progress = Math.round(p.percent * 100); },
+  });
   try {
-    const handle = await withWordTimeout(editor.whenReady(), "demarrage");
+    let handle;
+    try {
+      handle = await withWordTimeout(editor.whenReady(), "demarrage");
+    } catch (e) {
+      throw enrichDemarrageTimeout(e, progress);
+    }
     // Le type déclare setDocument(): void, mais l'implémentation est async :
     // on adopte la promesse renvoyée quand il y en a une, sinon le délai
     // ne peut pas borner cette étape (elle se résout alors aussitôt).

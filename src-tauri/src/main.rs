@@ -25,8 +25,15 @@ fn main() {
         .setup(|app| {
             let open =
                 MenuItem::with_id(app, "open", "Ouvrir Martinews Scribe", true, None::<&str>)?;
+            let devtools = MenuItem::with_id(
+                app,
+                "devtools",
+                "Ouvrir la console (DevTools)",
+                true,
+                None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", "Quitter complètement", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &devtools, &quit])?;
             let icon = app
                 .default_window_icon()
                 .cloned()
@@ -37,6 +44,13 @@ fn main() {
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show_main_window(app),
+                    // Diagnostic : ouvre la console DevTools de la fenêtre
+                    // principale (utile quand l'éditeur Word ne démarre pas).
+                    "devtools" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            window.open_devtools();
+                        }
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })

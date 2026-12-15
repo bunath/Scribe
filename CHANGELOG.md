@@ -1,5 +1,10 @@
 # Notes de version — Martinews Scribe
 
+## 1.1.1
+
+- **Éditeur Word** : créer ou ouvrir un document Word ne reste plus bloqué sur « Chargement de WordScribe… » — la politique de sécurité de l'appli bloquait le chargement des polices et les styles de l'éditeur.
+- **Message clair si le démarrage de Word cale** : après 25 s, l'app dit où le chargement a calé au lieu de rester bloquée sans message.
+
 ## 1.1.0
 
 - **Paramètres** (roue dentée à côté de ton nom, en haut à droite) : changer son mot de passe (avec vérification de l'ancien), vérifier les mises à jour, et lire ces notes de version.

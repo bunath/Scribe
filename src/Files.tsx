@@ -72,6 +72,14 @@ export default function Files({ me, scope, onOpen, initialDir = "", autoResume =
     folderInput.current?.setAttribute("webkitdirectory", "");
     folderInput.current?.setAttribute("directory", "");
   }, []);
+  useEffect(() => {
+    // Précharge le gros module de l'éditeur Word : en production (Tauri), son
+    // chargement au clic sur « Créer et ouvrir » peut rester bloqué sans
+    // jamais répondre ; chargé dès l'arrivée sur Fichiers, il est déjà là
+    // quand l'utilisateur crée un document. Les erreurs sont ignorées : le
+    // chargement sera retenté au clic, avec le délai d'attente de word-document.ts.
+    void import("@forevka/wordcanvas").catch(() => undefined);
+  }, []);
   useEffect(() => { setDir(initialDir); }, [initialDir]);
   useEffect(() => {
     let active = true;

@@ -41,7 +41,20 @@ function ensureSource() {
     git(["checkout", "--detach", commit]);
   }
   if (!existsSync(path.join(source, "package.json"))) throw new Error(`Le dépôt OpenReel est incomplet : ${source}`);
-  if (git(["rev-parse", "HEAD"]) !== commit) throw new Error(`OpenReel est sur un autre commit que celui prévu (${commit}). Aucun reset n’a été effectué.`);
+  if (git(["rev-parse", "HEAD"]) !== commit) {
+    // Le clone local est sur un autre commit (ex. après un git pull qui a
+    // changé le commit épinglé) : on bascule automatiquement dessus au lieu
+    // d'échouer et d'obliger à supprimer le dossier à la main.
+    console.log(`OpenReel est sur un autre commit, bascule vers ${commit}...`);
+    const fetch = spawnSync("git", ["-C", source, "fetch", "origin"], { stdio: "ignore" });
+    const checkout = fetch.status === 0 ? spawnSync("git", ["-C", source, "checkout", "--detach", commit], { stdio: "ignore" }) : null;
+    if (!checkout || checkout.status !== 0) {
+      console.log("Bascule impossible, re-clonage du dépôt...");
+      rmSync(source, { recursive: true, force: true });
+      run("git", ["clone", "--no-checkout", repository, source]);
+      git(["checkout", "--detach", commit]);
+    }
+  }
   // La branche clipchamp-redesign contient déjà l'intégration Scribe
   // (fichiers scribe-embed.ts / scribe-package.ts présents) : le patch
   // ne s'applique plus ni à l'endroit ni à l'envers sur ce code, on le saute.

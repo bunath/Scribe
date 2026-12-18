@@ -11,7 +11,7 @@ const patch = path.join(root, "patches", "openreel-scribe.patch");
 const toolsRoot = path.join(root, "public", "tools");
 const destination = path.join(toolsRoot, "openreel");
 const marker = path.join(root, "outputs", "openreel-build.sha256");
-const commit = "1bcacd62f67b702a987d15033b9f1db6b2c49b0e";
+const commit = "32a966072c0023c8c64b584efdf56704825d87c3";
 const repository = "https://github.com/bunath/videoscribe.git";
 const force = process.argv.includes("--force");
 const buildSignature = createHash("sha256").update(commit).update(readFileSync(patch)).digest("hex");
@@ -42,6 +42,10 @@ function ensureSource() {
   }
   if (!existsSync(path.join(source, "package.json"))) throw new Error(`Le dépôt OpenReel est incomplet : ${source}`);
   if (git(["rev-parse", "HEAD"]) !== commit) throw new Error(`OpenReel est sur un autre commit que celui prévu (${commit}). Aucun reset n’a été effectué.`);
+  // La branche clipchamp-redesign contient déjà l'intégration Scribe
+  // (fichiers scribe-embed.ts / scribe-package.ts présents) : le patch
+  // ne s'applique plus ni à l'endroit ni à l'envers sur ce code, on le saute.
+  if (existsSync(path.join(source, "apps", "web", "src", "scribe-embed.ts"))) return;
   if (!existsSync(patch)) throw new Error(`Le patch Scribe est absent : ${patch}`);
   if (hasPatchApplied()) return;
   const check = spawnSync("git", ["-C", source, "apply", "--check", patch], { stdio: "inherit" });

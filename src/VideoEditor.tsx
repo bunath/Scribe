@@ -308,6 +308,10 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         loadProject();
         return;
       }
+      if (data.type === "SCRIBE_OPEN_CLOUD_PICKER") {
+        if (open.canWrite) openCloudPicker();
+        return;
+      }
       if (data.type === "SCRIBE_DIRTY" && data.project && typeof data.project.id === "string") {
         fileRef.current = { schemaVersion: 1, editor: "openreel", project: data.project };
         setState("dirty");

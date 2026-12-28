@@ -13,7 +13,8 @@
     "lint": "tsc -b --noEmit",
     "tauri": "tauri",
     "test": "cd server && npm test",
-    "test:front": "tsx --test src/*.test.ts"
+    "test:front": "tsx --test src/*.test.ts",
+    "build:no-updater": "tauri build --bundles nsis --config src-tauri/tauri.conf.no-updater.json -- --no-default-features"
   },
   "dependencies": {
     "@forevka/wordcanvas": "^0.12.0",

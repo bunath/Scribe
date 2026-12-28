@@ -20,8 +20,19 @@ fn restart_app(app: AppHandle) {
     app.restart();
 }
 
+/// Vrai si le binaire inclut le plugin de mise à jour (feature `updater`).
+/// Le front l'appelle avant toute vérification : un build sans mise à jour
+/// ne tente jamais de joindre le serveur de releases.
+#[tauri::command]
+fn has_updater() -> bool {
+    cfg!(feature = "updater")
+}
+
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "updater")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .setup(|app| {
             let open =
                 MenuItem::with_id(app, "open", "Ouvrir Martinews Scribe", true, None::<&str>)?;
@@ -83,8 +94,7 @@ fn main() {
                 )
                 .build(),
         )
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![can_self_update, restart_app])
+        .invoke_handler(tauri::generate_handler![can_self_update, restart_app, has_updater])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {

@@ -47,9 +47,10 @@ export async function checkUpdateStatus(): Promise<UpdateStatus> {
   const env = (import.meta as { env?: { DEV?: boolean } }).env;
   if (env?.DEV) return { status: "unavailable", reason: "dev" };
   try {
-    const { check } = await import("@tauri-apps/plugin-updater");
     const { invoke } = await import("@tauri-apps/api/core");
+    if (!await invoke<boolean>("has_updater")) return { status: "unavailable", reason: "disabled" };
     if (!await invoke<boolean>("can_self_update")) return { status: "unavailable", reason: "disabled" };
+    const { check } = await import("@tauri-apps/plugin-updater");
     markUpdateChecked();
     return toUpdateStatus(await check(), appVersion);
   } catch (e) {
@@ -66,9 +67,10 @@ export async function checkForUpdate(ask: (v: string) => boolean | Promise<boole
   if (!opts.force && checkedRecently()) return;
   markUpdateChecked();
   try {
-    const { check } = await import("@tauri-apps/plugin-updater");
     const { invoke } = await import("@tauri-apps/api/core");
+    if (!await invoke<boolean>("has_updater")) return;
     if (!await invoke<boolean>("can_self_update")) return;
+    const { check } = await import("@tauri-apps/plugin-updater");
     const up = await check();
     if (up && await ask(up.version)) { await up.downloadAndInstall(); await invoke("restart_app"); }
   } catch (e) { console.warn("[update]", e); }

@@ -6,9 +6,9 @@
   "permissions": [
     "core:default",
     "opener:default",
-    "updater:default",
     "window-state:default",
     "allow-can-self-update",
+    "allow-has-updater",
     "allow-restart-app"
   ]
 }

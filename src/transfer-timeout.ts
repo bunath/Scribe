@@ -173,3 +173,23 @@ export async function readBodyStreaming(
   }
   return total;
 }
+
+/**
+ * Chien de garde d'inactivité pour un envoi : appelle onStall si kick()
+ * n'est pas rappelé dans idleMs. Un morceau qui cale sans qu'aucun octet
+ * ne parte est interrompu au lieu d'attendre le délai total de la requête :
+ * la reprise repart alors du dernier point confirmé, et l'appelant voit
+ * l'échec en secondes au lieu de minutes. Appeler kick() à chaque progression.
+ */
+export function createStallWatchdog(idleMs: number, onStall: () => void): { kick: () => void; clear: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const kick = () => {
+    if (stopped) return;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => { if (!stopped) onStall(); }, idleMs);
+  };
+  const clear = () => { stopped = true; if (timer !== undefined) clearTimeout(timer); };
+  kick();
+  return { kick, clear };
+}

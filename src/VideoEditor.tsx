@@ -82,6 +82,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
   const [packageBusy, setPackageBusy] = useState<"export" | "import" | null>(null);
   const packageInputRef = useRef<HTMLInputElement>(null);
   const pendingPackageRef = useRef<{ kind: "export" | "import"; requestId: string } | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const { confirm, dialog: confirmDialog } = useConfirm();
   const missingRef = useRef<OpenReelMedia[]>([]);
   const checkedSignatureRef = useRef<string | null>(null);
@@ -392,19 +393,31 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
         activeUploads.current.add(requestId);
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         const filename = `${safeFilePart(title)}-${stamp}.mp4`;
+        // L'export n'attend pas indéfiniment : passé 3 morceaux calés, le
+        // shell répond SCRIBE_EXPORT_ERROR au lieu de laisser la barre
+        // figée à 0 % pendant des minutes. Chaque reprise est affichée.
+        const exportAbort = new AbortController();
+        exportAbortRef.current = exportAbort;
         uploadQueue.current = uploadQueue.current.then(async () => {
           try {
             const file = new File([data.blob!], filename, { type: "video/mp4", lastModified: Date.now() });
             await A.uploadFile(siblingLoc(open.loc, filename), file, (percent) => {
               setProgress(percent);
               setMessage(`Enregistrement du MP4 · ${percent}% · ${fmtSize(Math.round(file.size * percent / 100))} / ${fmtSize(file.size)}`);
+            }, exportAbort.signal, {
+              maxFailures: 3,
+              onRetry: (failure) => setMessage(`Enregistrement du MP4 interrompu, reprise de l’envoi (tentative ${failure + 1}/4)…`),
             });
             post({ type: "SCRIBE_EXPORT_SAVED", requestId, path: filename, name: filename });
             setMessage(`Export enregistré : ${filename}`);
           } catch (error) {
-            post({ type: "SCRIBE_EXPORT_ERROR", requestId, message: (error as Error).message });
-            setMessage(`Enregistrement du MP4 impossible : ${(error as Error).message}`);
+            // Éditeur fermé entre-temps : plus personne n'écoute la réponse.
+            if (!exportAbort.signal.aborted) {
+              post({ type: "SCRIBE_EXPORT_ERROR", requestId, message: (error as Error).message });
+              setMessage(`Enregistrement du MP4 impossible : ${(error as Error).message}`);
+            }
           } finally {
+            if (exportAbortRef.current === exportAbort) exportAbortRef.current = null;
             activeUploads.current.delete(requestId);
             setProgress(null);
           }
@@ -486,6 +499,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
     const readyTimer = window.setInterval(() => post({ type: "SCRIBE_READY" }), 500);
     return () => {
       active = false;
+      exportAbortRef.current?.abort();
       window.clearTimeout(handshakeTimer);
       window.clearTimeout(autosaveTimer.current);
       window.clearTimeout(saveTimeout.current);

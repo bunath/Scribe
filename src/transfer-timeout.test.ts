@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-const { fetchWithTimeout, retryDelay, sleepAbortable } = await import("./transfer-timeout");
+const { createStallWatchdog, fetchWithTimeout, retryDelay, sleepAbortable } = await import("./transfer-timeout");
 
 const realFetch = globalThis.fetch;
 
@@ -70,4 +70,24 @@ test("retryDelay : 800 ms par tentative, plafonné à 5 s, interruptible", async
   const promise = retryDelay(10, controller.signal);
   setTimeout(() => controller.abort(), 20);
   await assert.rejects(promise, /interrompu/i);
+});
+
+test("createStallWatchdog : déclenche après le silence, kick() le réarme, clear() l’arrête", async () => {
+  let stalled = 0;
+  const watchdog = createStallWatchdog(30, () => { stalled++; });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(stalled, 1, "silence de 30 ms → onStall appelé une fois");
+  watchdog.clear();
+
+  stalled = 0;
+  const alive = createStallWatchdog(30, () => { stalled++; });
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    alive.kick();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(stalled, 0, "kick() régulier → pas de déclenchement");
+  alive.clear();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(stalled, 0, "clear() → plus aucun déclenchement");
 });

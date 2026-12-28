@@ -1,4 +1,4 @@
-import { fetchWithTimeout, retryDelay, withTimeout } from "./transfer-timeout";
+import { createStallWatchdog, fetchWithTimeout, retryDelay, withTimeout } from "./transfer-timeout";
 import { describeHttpError, httpError } from "./transfer-errors";
 import { createMemorySink, downloadStreamed, type StreamedDownloadOptions } from "./file-download";
 
@@ -95,6 +95,8 @@ async function callBytes(url: string, timeoutMs = 30_000): Promise<ArrayBuffer> 
 
 /** Délai sans réponse du serveur pendant un envoi (morceau ou écriture directe). */
 const XHR_TIMEOUT_MS = 30_000;
+/** Silence maximal sans octet envoyé avant d'interrompre un morceau et de reprendre. */
+const CHUNK_STALL_MS = 20_000;
 
 /** Envoi brut avec avancement réseau pour les imports de fichiers. */
 function writeWithProgress(l: Loc, data: XMLHttpRequestBodyInit, onProgress: (percent: number) => void, snap = false): Promise<void> {
@@ -132,13 +134,25 @@ function sendChunk(id: string, offset: number, chunk: Blob, fileSize: number, ch
     let settled = false;
     const fail = (error: Error) => { if (!settled) { settled = true; reject(error); } };
     const abort = () => xhr.abort();
+    // Sans chien de garde, un morceau qui cale sans progresser attendait le
+    // délai total de la requête (30 s) avant chaque reprise : la barre
+    // restait figée à 0 % pendant des minutes sans rien dire. Le chien de
+    // garde interrompt le morceau après 20 s de silence, chaque progression
+    // le réarme : un envoi lent mais vivant n'est jamais interrompu.
+    const stall = createStallWatchdog(CHUNK_STALL_MS, () => {
+      fail(new Error("L’envoi du morceau a calé ; reprise de l’import…"));
+      xhr.abort();
+    });
     xhr.open("PUT", url);
     if (token) xhr.setRequestHeader("Authorization", "Bearer " + token);
     xhr.setRequestHeader("X-Chunk-SHA256", chunkHash);
     // Sans délai, une connexion calée en plein morceau attendait indéfiniment.
     xhr.timeout = XHR_TIMEOUT_MS;
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && fileSize > 0) onProgress(Math.min(100, Math.round((offset + event.loaded) / fileSize * 100)));
+      if (event.lengthComputable && fileSize > 0) {
+        onProgress(Math.min(100, Math.round((offset + event.loaded) / fileSize * 100)));
+        stall.kick();
+      }
     };
     xhr.onerror = () => fail(new Error("Connexion interrompue; reprise de l’import…"));
     xhr.ontimeout = () => fail(new Error("Le serveur ne répond plus pendant l’envoi du morceau ; reprise de l’import…"));
@@ -152,17 +166,22 @@ function sendChunk(id: string, offset: number, chunk: Blob, fileSize: number, ch
         fail(httpError(xhr.status, parsed));
       }
     };
-    if (signal?.aborted) { fail(new Error("Import interrompu")); return; }
+    if (signal?.aborted) { stall.clear(); fail(new Error("Import interrompu")); return; }
     signal?.addEventListener("abort", abort, { once: true });
-    xhr.onloadend = () => signal?.removeEventListener("abort", abort);
+    xhr.onloadend = () => { stall.clear(); signal?.removeEventListener("abort", abort); };
     xhr.send(chunk);
   });
 }
-async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => void, signal?: AbortSignal) {
+/** Budget de reprises d'un envoi : par défaut 6, comme avant. Un appelant
+ *  qui attend une réponse rapide (export vidéo) peut le resserrer et être
+ *  prévenu de chaque reprise pour l'afficher au lieu d'une barre figée. */
+export type UploadOptions = { maxFailures?: number; onRetry?: (failure: number, error: Error) => void };
+async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => void, signal?: AbortSignal, options: UploadOptions = {}) {
   const session = await call<{ id: string; offset: number; resumed: boolean; completed?: boolean }>("POST", "/upload/start?" + qs(l), { size: file.size, lastModified: file.lastModified });
   if (session.completed) { onProgress(100); return; }
   let offset = session.offset, failures = 0;
   const chunkSize = 8 * 1024 * 1024;
+  const maxFailures = options.maxFailures ?? 6;
   onProgress(file.size ? Math.floor(offset / file.size * 100) : 0);
   while (offset < file.size) {
     if (signal?.aborted) throw new Error("Import interrompu");
@@ -192,7 +211,8 @@ async function uploadFile(l: Loc, file: File, onProgress: (percent: number) => v
       if (signal?.aborted) throw new Error("Import interrompu");
       const status = (e as Error & { status?: number }).status;
       if (status && status < 500 && status !== 408 && status !== 429) throw e;
-      if (++failures > 6) throw e;
+      if (++failures > maxFailures) throw e;
+      options.onRetry?.(failures, e as Error);
       await retryDelay(failures, signal);
       const current = await call<{ offset: number }>("GET", "/upload/" + encodeURIComponent(session.id));
       offset = current.offset; onProgress(Math.floor(offset / file.size * 100));

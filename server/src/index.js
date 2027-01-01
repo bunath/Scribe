@@ -371,7 +371,7 @@ function target(req, suppliedQuery) {
       if (!isVideoProject(s.path) || String(q.asset).includes("/") || String(q.asset).includes("\\")) throw fail(400, "Pièce jointe invalide");
       const base = path.join(sd, s.owner), rel = `${s.path}.assets/${String(q.asset)}`;
       return { abs: safeJoin(base, rel), owner: s.owner, rel, share: s, fromSnapshot: false,
-        canWrite: isOwner || (invited && s.mode === "edit" && isWordDoc(s.path)), base };
+        canWrite: isOwner || (invited && s.mode === "edit" && isCollaborative(s.path)), base };
     }
     // Source supprimée mais copie figée disponible : le partage se résout sur la copie.
     // Les écritures directes sur une copie figée sont refusées par les routes concernées.
@@ -382,7 +382,7 @@ function target(req, suppliedQuery) {
       if (snap && fs.existsSync(snap)) { abs = snap; fromSnapshot = true; }
     }
     return { abs, owner: s.owner, rel: s.path, share: s, fromSnapshot,
-      canWrite: isOwner || (invited && s.mode === "edit" && isWordDocument(s.path)), base: path.join(sd, s.owner) };
+      canWrite: isOwner || (invited && s.mode === "edit" && isCollaborative(s.path)), base: path.join(sd, s.owner) };
   }
   const rel = String(q.path || "");
   if (q.scope === "shared") {
@@ -408,7 +408,7 @@ const isWordDocument = (p) => isWordDoc(p) || isWordDocx(p);
 const isSheet = (p) => p.endsWith(".sheet.json");
 const isVideoProject = (p) => /\.(?:video\.json|videoscribe)$/i.test(p);
 const isVersionable = (p) => isDoc(p) || isWordDocument(p) || isSheet(p) || isVideoProject(p) || p.endsWith(".slides.json") || p.endsWith(".canvas.json");
-const isCollaborative = (p) => isWordDocument(p);
+const isCollaborative = (p) => isWordDocument(p) || isVideoProject(p);
 
 // États de correction : submitted (envoyé, pas encore traité) → pending (corrigé, en attente de l'élève)
 // → accepted | rejected. Les champs historiques base/html sont relus (compatibilité) mais ne sont plus écrits.
@@ -527,11 +527,11 @@ const pruneCollab = (now = Date.now()) => {
 };
 const collabSweeper = setInterval(() => pruneCollab(), 15_000);
 collabSweeper.unref?.();
-// Cible de collaboration : un document Word existant, jamais une pièce jointe ni un dossier.
+// Cible de collaboration : un document Word ou un montage vidéo existant, jamais une pièce jointe ni un dossier.
 function collabTarget(req) {
   const t = target(req);
   if (req.query.asset || (req.body && typeof req.body === "object" && req.body.asset)) throw fail(400, "Pièce jointe invalide");
-  if (!isWordDocument(t.rel)) throw fail(400, "Seuls les documents WordScribe peuvent être modifiés en collaboration");
+  if (!isCollaborative(t.rel)) throw fail(400, "Seuls les documents WordScribe et les montages vidéo peuvent être modifiés en collaboration");
   if (!fs.existsSync(t.abs) || fs.statSync(t.abs).isDirectory()) throw fail(404, "Introuvable");
   return t;
 }
@@ -659,7 +659,7 @@ app.put("/api/file", auth, wrap(async (req, res) => {
   const t = target(req); needWrite(t);
   if (!t.rel) throw fail(400, "Chemin manquant");
   if (t.fromSnapshot) throw fail(409, "Le fichier d'origine a été supprimé ; réimporte-le avant de le modifier (la copie figée reste disponible pour la correction)");
-  if (isWordDocument(t.rel)) {
+  if (isCollaborative(t.rel)) {
     const key = docKey(req.me.sheet, t.owner, t.rel);
     pruneCollab();
     const baseMtime = req.query.baseMtime === undefined ? null : Number(req.query.baseMtime);
@@ -923,9 +923,10 @@ app.post("/api/shares", auth, wrap(async (req, res) => {
 }));
 
 // ── Présence et verrou d'édition (issue #4) ───────────────────────────────
-// Une seule personne modifie un document Word à la fois ; les autres voient qui
-// modifie et qui regarde. Le verrou expire sans heartbeat (30 s par défaut) ;
-// la correction de l'enseignant reste séparée (mode "correction", sans verrou).
+// Une seule personne modifie un document Word ou un montage vidéo à la fois ;
+// les autres voient qui modifie et qui regarde. Le verrou expire sans
+// heartbeat (30 s par défaut) ; la correction de l'enseignant reste séparée
+// (mode "correction", sans verrou, documents Word seulement).
 app.get("/api/presence", auth, wrap((req, res) => {
   const t = collabTarget(req);
   pruneCollab();
@@ -936,6 +937,7 @@ app.post("/api/presence", auth, wrap(async (req, res) => {
   const mode = req.body?.mode;
   if (!["edit", "view", "correction"].includes(mode)) throw fail(400, "Mode de présence invalide");
   if (mode === "edit") needWrite(t);
+  if (mode === "correction" && !isWordDocument(t.rel)) throw fail(400, "La correction est réservée aux documents WordScribe");
   if (mode === "correction" && !(req.me.role === "admin" && t.share)) throw fail(403, "La correction est réservée à l'enseignant");
   const key = collabKey(t, req.me);
   const now = Date.now();

@@ -400,3 +400,9 @@ l'utilisateur, en haut à droite, avant « Déconnexion ». */
 .video-missing span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .video-missing small{color:#f0b9bd}
 .video-missing button{margin-left:auto;padding:5px 9px;font-size:11px}
+.video-conflict{z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;flex:none;padding:8px 14px;background:rgba(217,154,43,.12);border-bottom:1px solid rgba(217,154,43,.4);color:#f3d9a4;font-size:11px}
+.video-conflict>div:first-child{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;min-width:0;flex:1}
+.video-conflict b{color:#ffe1a1;font-size:12px}
+.video-conflict span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.video-conflict-actions{display:flex;gap:8px;margin-left:auto}
+.video-conflict-actions button{padding:5px 9px;font-size:11px}

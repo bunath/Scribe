@@ -251,7 +251,7 @@ export default function App() {
             isWordDocument(open.name)
               ? <WordCanvasEditor key={JSON.stringify(open.loc)} me={me} open={open} onClose={backToFiles} />
               : videoFocus
-                ? <VideoEditor key={JSON.stringify(open.loc)} open={open} onClose={backToFiles} />
+                ? <VideoEditor key={JSON.stringify(open.loc)} me={me} open={open} onClose={backToFiles} />
               : <Viewer open={open} onClose={backToFiles} />
           ) : tab === "me" ? <Files key={resumeTarget?.scope === "me" ? `me-${resumeTarget.serial}` : "me"} initialDir={resumeTarget?.scope === "me" ? resumeTarget.dir : ""} autoResume={resumeTarget?.scope === "me" ? resumeTarget.autoResume : false} me={me} scope="me" onOpen={openFile} />
           : tab === "shared" ? <Files key={resumeTarget?.scope === "shared" ? `sh-${resumeTarget.serial}` : "sh"} initialDir={resumeTarget?.scope === "shared" ? resumeTarget.dir : ""} autoResume={resumeTarget?.scope === "shared" ? resumeTarget.autoResume : false} me={me} scope="shared" onOpen={openFile} />

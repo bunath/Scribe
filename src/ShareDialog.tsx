@@ -16,7 +16,7 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
   const [usersLoading, setUsersLoading] = useState(true);
   const [usersError, setUsersError] = useState("");
   const [saving, setSaving] = useState(false);
-  const canEdit = isWordDocument(path);
+  const canEdit = isWordDocument(path) || isVideoProject(path);
   const canCorrect = isWordDocument(path);
   const isVideo = isVideoProject(path);
 
@@ -56,7 +56,7 @@ export default function ShareDialog({ path, onClose }: { path: string; onClose: 
             <option value="view">Lecture seule</option><option value="edit">Peuvent modifier</option></select></label>}
         {canEdit && mode === "edit" && <p className="muted">En écriture, une seule personne modifie à la fois : les autres voient qui est en train d’écrire, et un enregistrement ne peut pas écraser le travail de quelqu’un d’autre.</p>}
         {!canEdit && <p className="muted">Les fichiers partagés sont accessibles en lecture et au téléchargement.</p>}
-        {isVideo && <p className="muted">Le dossier d'assets du projet et les fichiers liés depuis Scribe seront aussi accessibles aux personnes invitées. Le montage reste consultable seulement : seul le propriétaire peut le modifier.</p>}
+        {isVideo && <p className="muted">Le dossier d'assets du projet et les fichiers liés depuis Scribe seront aussi accessibles aux personnes invitées. En écriture, une seule personne modifie le montage à la fois, comme pour un document Word.</p>}
         {canCorrect && <div className="correction-send-box"><div><b>À faire corriger ?</b><small>Envoie directement ce document à l’enseignant. Il le retrouvera dans l’onglet Corrections.</small></div><label className="check"><input type="checkbox" checked={teacher} onChange={(e) => setTeacher(e.target.checked)} /> Envoyer à l’enseignant pour correction</label></div>}
         {err && <p className="err">{err}</p>}
         <div className="row"><button onClick={onClose}>Annuler</button><button className="primary" disabled={usersLoading || !!usersError || saving} onClick={save}>{saving ? <><LoaderCircle className="spin" size={15} /> Enregistrement…</> : "Enregistrer"}</button></div>

@@ -2,17 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
-import { ArrowLeft, ArrowUp, Eraser, FileAudio, FileImage, FileVideo, Film, Folder, History, LoaderCircle, LockKeyhole, Package, Save, Upload } from "lucide-react";
-import { A, type Entry, type Loc, type Version } from "./api";
+import { ArrowLeft, ArrowUp, Eraser, FileAudio, FileImage, FileVideo, Film, Folder, History, LoaderCircle, LockKeyhole, Package, Save, Upload, Users } from "lucide-react";
+import { A, type Entry, type Loc, type Me, type PresenceInfo, type ScribeErrorDetails, type Version } from "./api";
 import type { Open } from "./App";
 import { useConfirm } from "./confirm-dialog";
 import { docTitle, ext, fmtSize } from "./util";
+import { copyProjectName, othersPresent, presenceLabel } from "./video-collab";
 import { assetDirPath, findMissingMedia, findOrphanAssets, mediaDisplayName, mediaSignature, packageFilename, safeFilePart } from "./video-media";
 
 type OpenReelMedia = { id: string; name?: string; scribeFile?: string; scribeReference?: { scope: "me" | "shared"; path: string }; metadata?: { fileSize?: number }; [key: string]: unknown };
 type OpenReelProject = { id: string; mediaLibrary?: { items?: OpenReelMedia[] }; tracks?: { items?: unknown[] }[]; [key: string]: unknown };
 type VideoScribeFile = { schemaVersion: 1; editor: "openreel"; project: OpenReelProject | null };
 type SaveState = "loading" | "saved" | "dirty" | "saving" | "error";
+type VideoConflict = { kind: "locked" | "conflict"; holderName?: string } | null;
 type ScribeMessage = { type?: string; project?: OpenReelProject; mediaId?: string; name?: string; path?: string; blob?: Blob; requestId?: string; message?: string; reference?: { scope: "me" | "shared"; path: string }; removed?: { mediaId?: string; name?: string; scribeFile?: string }[] };
 
 const emptyFile = (): VideoScribeFile => ({ schemaVersion: 1, editor: "openreel", project: null });
@@ -68,7 +70,7 @@ function projectSummary(project: OpenReelProject | null) {
   };
 }
 
-export default function VideoEditor({ open, onClose }: { open: Open; onClose: () => void }) {
+export default function VideoEditor({ me, open, onClose }: { me: Me; open: Open; onClose: () => void }) {
   const title = docTitle(open.name);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const fileRef = useRef<VideoScribeFile>(emptyFile());
@@ -80,6 +82,17 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
   const pendingSave = useRef<((saved: boolean) => void) | null>(null);
   const pendingSnapshot = useRef(false);
   const saveTimeout = useRef<number>();
+  // Collaboration (issue #4, comme WordScribe) : présence + verrou à tour de
+  // rôle. Le verrou est un plus pour l'interface ; la garde dure reste la
+  // vérification de version côté serveur (409 locked / conflict).
+  const baseMtime = useRef<number | null>(null);
+  const holdsLock = useRef(false);
+  const lockedByRef = useRef<string | null>(null);
+  const [presence, setPresence] = useState<PresenceInfo | null>(null);
+  const [lockedBy, setLockedBy] = useState<{ name: string; since: number } | null>(null);
+  const [lockLost, setLockLost] = useState(false);
+  const [conflict, setConflict] = useState<VideoConflict>(null);
+  const [copyBusy, setCopyBusy] = useState(false);
   const [state, setState] = useState<SaveState>("loading");
   const [loaded, setLoaded] = useState(false);
   const [frameReady, setFrameReady] = useState(false);
@@ -236,7 +249,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
   }, [frameReady, origin, packageBusy, confirm]);
 
   const saveProject = useCallback((snapshot = false): Promise<boolean> => {
-    if (!open.canWrite) return Promise.resolve(false);
+    if (!open.canWrite || lockedByRef.current) return Promise.resolve(false);
     const task = saveQueue.current.catch(() => false).then(async () => {
       const current = fileRef.current;
       // Un média dont la liste a changé depuis la dernière vérification est
@@ -259,11 +272,28 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
       }
       setState("saving");
       try {
-        await A.write(open.loc, JSON.stringify(current), snapshot);
+        // Sauvegarde conditionnée à la version chargée : le serveur refuse
+        // (409) si quelqu'un d'autre a modifié le montage entre-temps.
+        const result = await A.write(open.loc, JSON.stringify(current), snapshot, { baseMtime: baseMtime.current ?? undefined });
+        baseMtime.current = result.mtime;
         setState("saved");
         setMessage("");
         return true;
       } catch (error) {
+        const details = (error as Error & { details?: ScribeErrorDetails }).details;
+        if (details?.code === "locked" || details?.code === "conflict") {
+          if (details.code === "locked" && details.holder) {
+            lockedByRef.current = details.holder.name;
+            setLockedBy({ name: details.holder.name, since: details.holder.since });
+          }
+          holdsLock.current = false;
+          setConflict({ kind: details.code, holderName: details.holder?.name });
+          setState("error");
+          setMessage(details.code === "locked"
+            ? `« ${details.holder?.name} » est en train de modifier ce montage`
+            : "Ce montage a été modifié par quelqu’un d’autre depuis son ouverture");
+          return false;
+        }
         setState("error");
         setMessage((error as Error).message || "La sauvegarde du projet a échoué.");
         return false;
@@ -275,24 +305,73 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
 
   useEffect(() => {
     let active = true;
+    let beat: number | undefined;
     setLoaded(false);
     setState("loading");
+    holdsLock.current = false;
+    lockedByRef.current = null;
+    setPresence(null); setLockedBy(null); setLockLost(false); setConflict(null);
     fileRef.current = emptyFile();
-    void A.read(open.loc).then((content) => {
-      const parsed = asVideoFile(JSON.parse(content));
-      if (!active) return;
-      fileRef.current = parsed;
-      setState("saved");
-      setLoaded(true);
-    }).catch((error) => {
-      if (!active) return;
-      setState("error");
-      const reason = (error as Error).message || "Impossible de lire ce projet vidéo.";
-      setMessage(reason);
-      setFrameError(reason);
-    });
-    return () => { active = false; window.clearTimeout(autosaveTimer.current); };
-  }, [open.loc]);
+    void (async () => {
+      try {
+        const content = await A.read(open.loc);
+        const parsed = asVideoFile(JSON.parse(content));
+        if (!active) return;
+        fileRef.current = parsed;
+        setState("saved");
+        setLoaded(true);
+        // Collaboration : présence et verrou avant d'ouvrir l'éditeur. La
+        // présence est un plus, pas un blocage : si le serveur ne répond pas,
+        // le montage s'ouvre quand même et la sauvegarde reste gardée par la version.
+        try {
+          baseMtime.current = (await A.fileInfo(open.loc)).mtime;
+          if (open.canWrite) {
+            const p = await A.presence(open.loc, "edit", baseMtime.current);
+            holdsLock.current = true;
+            if (active) setPresence(p);
+          } else {
+            const p = await A.presence(open.loc, "view").catch(() => null);
+            if (active && p) setPresence(p);
+          }
+        } catch (error) {
+          const details = (error as Error & { details?: ScribeErrorDetails }).details;
+          if (details?.code === "locked" && details.holder) {
+            lockedByRef.current = details.holder.name;
+            if (active) {
+              setLockedBy({ name: details.holder.name, since: details.holder.since });
+              setPresence(await A.getPresence(open.loc).catch(() => null));
+            }
+          }
+        }
+      } catch (error) {
+        if (!active) return;
+        setState("error");
+        const reason = (error as Error).message || "Impossible de lire ce projet vidéo.";
+        setMessage(reason);
+        setFrameError(reason);
+      }
+    })();
+    // Heartbeat : prolonge présence et verrou toutes les 10 s (bail de 30 s côté serveur).
+    beat = window.setInterval(() => {
+      void A.presenceHeartbeat(open.loc).then((p) => {
+        if (!active) return;
+        setPresence(p);
+        if (holdsLock.current && !p.holdsLock) {
+          holdsLock.current = false;
+          if (p.lock) {
+            lockedByRef.current = p.lock.name;
+            setLockedBy({ name: p.lock.name, since: p.lock.since });
+          } else setLockLost(true);
+        }
+      }).catch(() => { /* réseau coupé : le verrou expirera côté serveur, la sauvegarde reste gardée par la version */ });
+    }, 10_000);
+    return () => {
+      active = false;
+      window.clearTimeout(autosaveTimer.current);
+      window.clearInterval(beat);
+      void A.presenceLeave(open.loc).catch(() => undefined);
+    };
+  }, [open.loc, open.canWrite]);
 
   useEffect(() => {
     if (loaded) void checkMedia();
@@ -342,6 +421,9 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
           return;
         }
         setMessage(activeUploads.current.size ? `Envoi de ${activeUploads.current.size} média${activeUploads.current.size > 1 ? "s" : ""} dans Scribe…` : "");
+        // Verrou détenu par quelqu'un d'autre : les modifications locales ne
+        // s'enregistrent pas, le panneau de conflit propose la marche à suivre.
+        if (lockedByRef.current) return;
         window.clearTimeout(autosaveTimer.current);
         autosaveTimer.current = window.setTimeout(() => {
           void uploadQueue.current.then(() => saveProject());
@@ -532,6 +614,60 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
     };
   }, [loaded, open.canWrite, open.loc, origin, saveProject, title, checkMedia, confirm]);
 
+  // ── Résolution des conflits de collaboration ──────────────────────────
+  // Reprendre le verrou quand il est libre. L'iframe garde le montage
+  // intact derrière le voile de lecture seule : pas besoin de le reconstruire.
+  const retryLock = async () => {
+    try {
+      const p = await A.presence(open.loc, "edit", baseMtime.current ?? undefined);
+      holdsLock.current = true;
+      lockedByRef.current = null;
+      setLockedBy(null); setLockLost(false); setConflict(null); setPresence(p); setMessage("");
+    } catch (error) {
+      const details = (error as Error & { details?: ScribeErrorDetails }).details;
+      if (details?.code === "locked" && details.holder) {
+        lockedByRef.current = details.holder.name;
+        setLockedBy({ name: details.holder.name, since: details.holder.since });
+        setMessage(`« ${details.holder.name} » est en train de modifier ce montage`);
+      } else setMessage((error as Error).message);
+    }
+  };
+
+  const reloadFromServer = async () => {
+    const ok = await confirm({
+      title: "Recharger la dernière version ?",
+      message: "Recharger la dernière version du serveur ? Tes modifications non enregistrées seront perdues.",
+      confirmLabel: "Recharger",
+    });
+    if (!ok) return;
+    try {
+      const parsed = asVideoFile(JSON.parse(await A.read(open.loc)));
+      fileRef.current = parsed;
+      baseMtime.current = (await A.fileInfo(open.loc)).mtime;
+      iframeRef.current?.contentWindow?.postMessage({ type: "SCRIBE_LOAD", project: parsed.project, name: title }, origin);
+      setConflict(null); setLockedBy(null); lockedByRef.current = null;
+      setState("saved");
+      setMessage("Dernière version rechargée.");
+      await checkMedia();
+    } catch (error) { setMessage(`Rechargement impossible : ${(error as Error).message}`); }
+  };
+
+  const saveCopy = async () => {
+    if (copyBusy) return;
+    setCopyBusy(true);
+    try {
+      // La copie va toujours dans l'espace personnel, même pour un montage
+      // partagé : on ne suppose aucun droit d'écriture ailleurs.
+      const suffix = open.name.toLowerCase().endsWith(".video.json") ? ".video.json" : ".videoscribe";
+      const siblings = await A.ls({ scope: "me", path: "" });
+      const name = copyProjectName(title, me.name, suffix, siblings.entries.map((entry) => entry.name));
+      await A.write({ scope: "me", path: name }, JSON.stringify(fileRef.current), true);
+      setConflict(null);
+      setMessage(`Copie enregistrée dans ton espace : « ${name} »`);
+    } catch (error) { setMessage(`Copie impossible : ${(error as Error).message}`); }
+    finally { setCopyBusy(false); }
+  };
+
   const requestSave = useCallback((snapshot = false): Promise<boolean> => {
     const frame = iframeRef.current?.contentWindow;
     if (!frame || !frameReady) return saveProject(snapshot);
@@ -605,7 +741,8 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
     const saved = await requestSave(true);
     if (!saved) return;
     try {
-      await A.write(open.loc, JSON.stringify(preview), true);
+      const result = await A.write(open.loc, JSON.stringify(preview), true, { baseMtime: baseMtime.current ?? undefined });
+      baseMtime.current = result.mtime;
       fileRef.current = preview;
       iframeRef.current?.contentWindow?.postMessage({ type: "SCRIBE_LOAD", project: preview.project, name: title }, origin);
       setVersions(null);
@@ -619,11 +756,13 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
   const leave = async () => {
     if (activeUploads.current.size) await uploadQueue.current;
     if (open.canWrite && frameReady && !(await requestSave())) return;
+    void A.presenceLeave(open.loc).catch(() => undefined);
     onClose();
   };
 
   const currentSummary = projectSummary(fileRef.current.project);
   const previewSummary = projectSummary(preview?.project || null);
+  const others = othersPresent(presence, me.id);
   return <section className="video-editor" aria-label="Montage vidéo Scribe">
     <header className="video-project-bar">
       <button onClick={() => void leave()}><ArrowLeft size={16} /> Retour aux fichiers</button>
@@ -632,15 +771,34 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
       <span className="video-save-state" data-state={state} role="status" aria-live="polite">
         {state === "loading" ? "Ouverture…" : state === "dirty" ? "Modifications…" : state === "saving" ? "Enregistrement…" : state === "error" ? "À vérifier" : "Enregistré"}
       </span>
+      {others.length > 0 && <span className="collab-presence" title={others.map((u) => presenceLabel(u, presence?.lock?.userId)).join("\n")}><Users size={14} /> {others.map((u) => presenceLabel(u, presence?.lock?.userId)).join(" · ")}</span>}
       {open.canWrite && <>
-        <button disabled={state === "loading" || !frameReady} onClick={openCloudPicker}><Film size={16} /> Depuis Scribe</button>
-        <button disabled={state === "loading" || activeUploads.current.size > 0} title="Enregistrer maintenant" onClick={() => void requestSave()}><Save size={16} /> Enregistrer</button>
+        <button disabled={state === "loading" || !frameReady || !!lockedBy} onClick={openCloudPicker}><Film size={16} /> Depuis Scribe</button>
+        <button disabled={state === "loading" || activeUploads.current.size > 0 || !!lockedBy} title="Enregistrer maintenant" onClick={() => void requestSave()}><Save size={16} /> Enregistrer</button>
         <button disabled={state === "loading"} onClick={() => void showHistory()}><History size={16} /> Versions</button>
-        <button disabled={state === "loading" || cleaning || !!open.loc.share} title="Retirer du dossier du projet les fichiers qu'aucun média n'utilise plus" onClick={() => void cleanupOrphans()}><Eraser size={16} /> Nettoyer les médias inutilisés</button>
-        <button disabled={state === "loading" || !frameReady || packageBusy !== null} title="Exporter le projet en un seul fichier (.oreelpack), avec tous les médias" onClick={() => void exportPackage()}><Package size={16} /> Exporter le projet</button>
-        <button disabled={state === "loading" || packageBusy !== null} title="Importer un projet (.oreelpack) — le montage actuel sera remplacé" onClick={() => packageInputRef.current?.click()}><Upload size={16} /> Importer un projet</button>
+        <button disabled={state === "loading" || cleaning || !!open.loc.share || !!lockedBy} title="Retirer du dossier du projet les fichiers qu'aucun média n'utilise plus" onClick={() => void cleanupOrphans()}><Eraser size={16} /> Nettoyer les médias inutilisés</button>
+        <button disabled={state === "loading" || !frameReady || packageBusy !== null || !!lockedBy} title="Exporter le projet en un seul fichier (.oreelpack), avec tous les médias" onClick={() => void exportPackage()}><Package size={16} /> Exporter le projet</button>
+        <button disabled={state === "loading" || packageBusy !== null || !!lockedBy} title="Importer un projet (.oreelpack) — le montage actuel sera remplacé" onClick={() => packageInputRef.current?.click()}><Upload size={16} /> Importer un projet</button>
       </>}
     </header>
+    {lockedBy && <div className="collab-banner" role="status">
+      <div><b>« {lockedBy.name} » est en train de modifier ce montage</b><span>Tu peux le consulter. Tes modifications ne seront pas enregistrées tant que le montage est verrouillé.</span></div>
+      <div className="collab-banner-actions"><button onClick={() => void retryLock()}>Réessayer de modifier</button></div>
+    </div>}
+    {lockLost && !lockedBy && <div className="collab-banner" role="status">
+      <div><b>Ton verrou d’édition a expiré</b><span>La connexion a peut-être été coupée. Tes modifications sont gardées dans cet onglet, mais quelqu’un d’autre peut prendre le montage entre-temps.</span></div>
+      <div className="collab-banner-actions"><button onClick={() => void retryLock()}>Reprendre la modification</button></div>
+    </div>}
+    {conflict && <div className="video-conflict" role="alertdialog" aria-label="Conflit de sauvegarde">
+      <div><b>{conflict.kind === "locked" ? "Montage en cours de modification" : "Le montage a changé depuis son ouverture"}</b><span>{conflict.kind === "locked"
+        ? `« ${conflict.holderName} » est en train de modifier ce montage. Ton enregistrement a été refusé pour ne pas écraser ses changements.`
+        : "Ce montage a été modifié par quelqu’un d’autre depuis son ouverture. Ton enregistrement a été refusé pour ne pas écraser ses changements."}</span></div>
+      <div className="video-conflict-actions">
+        <button onClick={() => void reloadFromServer()}>Recharger la dernière version</button>
+        <button disabled={copyBusy} onClick={() => void saveCopy()}>Enregistrer une copie dans Mes dossiers</button>
+        <button onClick={() => setConflict(null)}>Fermer</button>
+      </div>
+    </div>}
     <input ref={packageInputRef} type="file" accept=".oreelpack,application/octet-stream" hidden onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void importPackageFile(file); }} />
     {(message || progress !== null) && <div className="video-status" role={state === "error" ? "alert" : "status"}>
       <span>{message || "Transfert en cours…"}</span>
@@ -655,7 +813,7 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
     {!frameReady && !frameError && <div className="video-embed-loading"><LoaderCircle className="spin" size={22} />Ouverture de l’éditeur vidéo…</div>}
     {frameError && <div className="video-embed-error" role="alert"><Film size={24} /><b>OpenReel ne s’est pas chargé</b><span>{frameError}</span></div>}
     {loaded && <iframe ref={iframeRef} title={`OpenReel — ${title}`} src={toolUrl} hidden={!frameReady || !!frameError} allow="autoplay; camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write" referrerPolicy="no-referrer" />}
-    {!open.canWrite && frameReady && <div className="video-readonly-cover"><LockKeyhole size={21} /><b>Lecture seule</b><span>Ce projet est consultable sans droit de modification.</span></div>}
+    {(!open.canWrite || lockedBy) && frameReady && <div className="video-readonly-cover"><LockKeyhole size={21} /><b>{lockedBy ? `« ${lockedBy.name} » est en train de modifier ce montage` : "Lecture seule"}</b><span>{lockedBy ? "Tu peux le consulter. Réessaie de modifier quand le montage est libre." : "Ce projet est consultable sans droit de modification."}</span></div>}
     {cloudOpen && <div className="video-cloud-backdrop" onClick={() => setCloudOpen(false)}>
       <section className="video-cloud-picker" role="dialog" aria-modal="true" aria-label="Ajouter un média depuis Scribe" onClick={(event) => event.stopPropagation()}>
         <div className="video-cloud-heading"><span className="video-project-icon"><Film size={19} /></span><div><b>Ajouter depuis Scribe</b><small>Le média reste dans son dossier : seul un lien est ajouté au montage.</small></div><button onClick={() => setCloudOpen(false)}>Fermer</button></div>

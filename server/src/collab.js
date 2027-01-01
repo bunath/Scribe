@@ -1,4 +1,5 @@
 // Collaboration sans CRDT (issue #4) : présence + verrou d'édition à bail + sauvegarde conditionnée.
+// S'applique aux documents WordScribe et aux montages vidéo (même registre, même verrou).
 //
 // Le registre est en mémoire : un seul processus serveur. Un verrou expire sans
 // heartbeat ; la sauvegarde reste protégée par la vérification de version, même
@@ -116,7 +117,7 @@ export function heartbeatLock(store, key, userId, now = Date.now()) {
 }
 
 /**
- * Garde dure avant écriture d'un document Word.
+ * Garde dure avant écriture d'un document collaboratif (Word ou montage vidéo).
  * Retourne null si l'écriture est autorisée, sinon { message, details } avec
  * details.code = "locked" (verrou détenu par un autre utilisateur vivant) ou
  * "conflict" (le fichier a changé depuis la version chargée par l'auteur).

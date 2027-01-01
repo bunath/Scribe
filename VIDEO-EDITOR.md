@@ -26,7 +26,7 @@ Le bouton **Exporter le projet** crée un seul fichier `<titre>-<horodatage>.ore
 
 Partager un projet `.videoscribe` partage en bloc le projet, son dossier d'assets et les fichiers liés depuis Scribe : un invité qui ouvre le projet voit tous ses médias, sans « média manquant ». Techniquement, les assets sont accessibles via le partage (`share` + `asset`, déjà prévu côté serveur) et les liens « Mes dossiers » du propriétaire via la route `share` + `ref`, qui ne sert que les chemins listés dans le projet — aucun autre fichier du propriétaire n'est accessible par ce biais.
 
-Limite actuelle : le montage partagé est consultable seulement. Seul le propriétaire peut modifier le projet : le verrou de collaboration n'existe que pour les documents WordScribe, pas encore pour la vidéo. La collaboration en temps réel sur un montage n'est donc pas activée.
+Limite actuelle : le montage partagé se modifie à tour de rôle, comme un document WordScribe : une seule personne détient le verrou d'édition à la fois (bail de 30 s, prolongé toutes les 10 s), les autres voient qui modifie et qui regarde, et la sauvegarde est refusée (409) si le montage a changé depuis son ouverture — le panneau de conflit propose alors de recharger la dernière version ou d'enregistrer une copie dans « Mes dossiers ». Pas de coédition simultanée : deux personnes ne modifient jamais la même timeline en même temps, et il n'y a pas de fusion des modifications.
 
 ## Premier démarrage et reconstruction
 
@@ -42,4 +42,4 @@ Les modifications du fork sont conservées dans `patches/openreel-scribe.patch`.
 
 Le site et l’éditeur vidéo sont livrés avec le client Scribe. Le serveur ne reçoit que les fichiers et leurs métadonnées. `server/src/index.js` reconnaît désormais `.videoscribe` pour les versions et les médias associés, et sert les fichiers liés d'un projet partagé (route `share` + `ref`) : ces modifications doivent être déployées sur le serveur pour avoir l’historique de 21 jours, les liens de médias dans les projets partagés et la vérification des médias manquants sur un projet partagé. Elles ne modifient ni MariaDB ni les ports/Funnel.
 
-La collaboration en temps réel sur un montage vidéo n’est pas activée. Le format conserve un projet personnel et ses médias ; le traitement vidéo à grande échelle dépend aussi des codecs et de la mémoire disponibles dans la WebView.
+La collaboration sur un montage vidéo reprend le mécanisme des documents WordScribe (présence + verrou à bail + sauvegarde conditionnée, `server/src/collab.js`) : le partage en écriture est conservé pour les projets `.videoscribe`, l'invité peut écrire le projet et ses assets, et la correction reste réservée aux documents Word. Il n'y a pas de coédition simultanée : une seule personne modifie à la fois.

@@ -273,6 +273,80 @@ test("collaboration : verrou, présence et conflit de version", async () => {
   } finally { srv.close(); }
 });
 
+test("collaboration vidéo : verrou, présence et conflit de version sur un montage partagé", async () => {
+  const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
+  const j = async (m, u, body, tok, raw) => {
+    const r = await fetch(B + u, { method: m, headers: { ...(tok ? { authorization: `Bearer ${tok}` } : {}), ...(body ? { "content-type": "application/json" } : {}) }, body: raw ?? (body ? JSON.stringify(body) : undefined) });
+    return { status: r.status, body: await r.text().then((t) => { try { return JSON.parse(t); } catch { return t; } }) };
+  };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const video = (id) => JSON.stringify({ schemaVersion: 1, editor: "openreel", project: { id, mediaLibrary: { items: [] }, tracks: [] } });
+  try {
+    const ws = (await j("POST", "/workspaces", { key: "k", sheetId: SHEET_VIDEO, adminUser: "prof", adminPassword: "12345678", names: ["Léa Martin", "Hugo Petit"] })).body;
+    const [lea, hugo] = ws.users;
+    const login = async (user, code) => {
+      const first = (await j("POST", "/login", { sheet: SHEET_VIDEO, user: user.user, secret: code })).body;
+      await j("POST", "/password", { newPassword: "nouveaumdp1" }, first.token);
+      return (await j("POST", "/login", { sheet: SHEET_VIDEO, user: user.user, secret: "nouveaumdp1" })).body.token;
+    };
+    const tLea = await login(lea, lea.code), tHugo = await login(hugo, hugo.code);
+
+    const put1 = await j("PUT", "/file?path=montage.videoscribe", undefined, tLea, video("p1"));
+    assert.equal(put1.status, 200);
+    const v1 = put1.body.mtime;
+
+    // Léa prend le verrou ; le partage en écriture conserve le mode edit pour la vidéo.
+    const lock = await j("POST", "/presence?path=montage.videoscribe", { mode: "edit", baseMtime: v1 }, tLea);
+    assert.equal(lock.status, 200);
+    assert.equal(lock.body.holdsLock, true);
+    await j("POST", "/shares", { path: "montage.videoscribe", withUsers: [hugo.user], mode: "edit" }, tLea);
+    const sid = (await j("GET", "/shares", undefined, tLea)).body.outgoing[0].id;
+    assert.equal((await j("GET", "/shares", undefined, tLea)).body.outgoing[0].mode, "edit");
+    // L'invité peut écrire le projet et ses assets.
+    assert.equal((await j("GET", `/file-info?share=${sid}`, undefined, tHugo)).body.canWrite, true);
+    assert.equal((await j("PUT", `/file?share=${sid}&asset=clip.mp4`, undefined, tHugo, "fake-mp4")).status, 200);
+    // Mais pas prendre le verrou tant que Léa le détient.
+    const denied = await j("POST", `/presence?share=${sid}`, { mode: "edit" }, tHugo);
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.details.code, "locked");
+    assert.equal(denied.body.details.holder.name, "Léa Martin");
+    const seen = await j("GET", `/presence?share=${sid}`, undefined, tHugo);
+    assert.equal(seen.body.lock.name, "Léa Martin");
+    assert.deepEqual(seen.body.editors.map((u) => u.name), ["Léa Martin"]);
+    assert.deepEqual(seen.body.viewers.map((u) => u.name), ["Hugo Petit"]);
+    assert.equal((await j("PUT", `/file?share=${sid}`, undefined, tHugo, video("p-hugo"))).status, 409);
+
+    // Léa enregistre avec la bonne version, puis libère le verrou.
+    const put2 = await j("PUT", `/file?path=montage.videoscribe&baseMtime=${v1}`, undefined, tLea, video("p2"));
+    assert.equal(put2.status, 200);
+    const v2 = put2.body.mtime;
+    assert.notEqual(v2, v1);
+    assert.equal((await j("POST", "/presence/leave?path=montage.videoscribe", {}, tLea)).status, 200);
+
+    // Version périmée : conflit explicite, fichier intact.
+    const stale = await j("PUT", `/file?share=${sid}&baseMtime=${v1}`, undefined, tHugo, video("p-hugo"));
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.details.code, "conflict");
+    assert.equal(stale.body.details.currentMtime, v2);
+    assert.deepEqual((await j("GET", "/file?path=montage.videoscribe", undefined, tLea)).body, JSON.parse(video("p2")));
+    const put3 = await j("PUT", `/file?share=${sid}&baseMtime=${v2}`, undefined, tHugo, video("p3"));
+    assert.equal(put3.status, 200);
+    const v3 = put3.body.mtime;
+
+    // Heartbeat : Hugo garde le verrou ; après expiration, Léa peut le reprendre.
+    const held = await j("POST", `/presence?share=${sid}`, { mode: "edit", baseMtime: v3 }, tHugo);
+    assert.equal(held.body.holdsLock, true);
+    assert.equal((await j("POST", `/presence/heartbeat?share=${sid}`, {}, tHugo)).body.holdsLock, true);
+    await sleep(400);
+    const retaken = await j("POST", "/presence?path=montage.videoscribe", { mode: "edit", baseMtime: v3 }, tLea);
+    assert.equal(retaken.status, 200, "le verrou expiré doit pouvoir être repris");
+    assert.equal(retaken.body.holdsLock, true);
+
+    // La correction reste réservée aux documents Word.
+    assert.equal((await j("POST", `/presence?share=${sid}`, { mode: "correction" }, tHugo)).status, 400);
+  } finally { srv.close(); }
+});
+
 test("issue #5 : copie figée DOCX — suppression de la source retire la soumission, correction puis acceptation", async () => {
   const srv = app.listen(0); const B = `http://localhost:${srv.address().port}/api`;
   const { j, getBytes, student: t, teacher: at } = await makeSheet(B, SHEET_B, "Léa Martin");

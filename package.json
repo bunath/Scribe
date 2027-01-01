@@ -19,6 +19,8 @@
   "dependencies": {
     "@forevka/wordcanvas": "^0.12.0",
     "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-fs": "^2.8.0",
     "@tauri-apps/plugin-opener": "^2.2.0",
     "@tauri-apps/plugin-updater": "^2.3.0",
     "@videojs/react": "^10.8.0",

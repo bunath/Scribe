@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeFile } from "@tauri-apps/plugin-fs";
 import { ArrowLeft, ArrowUp, Eraser, FileAudio, FileImage, FileVideo, Film, Folder, History, LoaderCircle, LockKeyhole, Package, Save, Upload } from "lucide-react";
 import { A, type Entry, type Loc, type Version } from "./api";
 import type { Open } from "./App";
@@ -21,6 +24,21 @@ const siblingLoc = (project: Loc, filename: string): Loc => {
   const path = project.path || "";
   const directory = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
   return { scope: project.scope || "me", path: `${directory}${filename}` };
+};
+
+// Copie sur ce PC : après l'enregistrement dans Scribe, la boîte de
+// dialogue native propose un emplacement sur le PC. Annuler garde
+// seulement la copie Scribe. Le dialogue ajoute le chemin choisi au
+// périmètre du plugin fs, donc l'écriture est autorisée sans portée large.
+const savePcCopy = async (filename: string, blob: Blob): Promise<string | null> => {
+  if (!isTauri()) return null;
+  const path = await save({
+    defaultPath: filename,
+    filters: [{ name: "Vidéo MP4", extensions: ["mp4"] }],
+  });
+  if (!path) return null;
+  await writeFile(path, blob.stream());
+  return path;
 };
 const asVideoFile = (value: unknown): VideoScribeFile => {
   if (!value || typeof value !== "object") throw new Error("Ce fichier n’est pas un projet VideoScribe valide.");
@@ -410,6 +428,12 @@ export default function VideoEditor({ open, onClose }: { open: Open; onClose: ()
             });
             post({ type: "SCRIBE_EXPORT_SAVED", requestId, path: filename, name: filename });
             setMessage(`Export enregistré : ${filename}`);
+            try {
+              const pcPath = await savePcCopy(filename, file);
+              if (pcPath) setMessage(`Export enregistré : ${filename} — copie sur ce PC : ${pcPath}`);
+            } catch {
+              setMessage(`Export enregistré : ${filename} — la copie sur ce PC n'a pas pu être écrite.`);
+            }
           } catch (error) {
             // Éditeur fermé entre-temps : plus personne n'écoute la réponse.
             if (!exportAbort.signal.aborted) {

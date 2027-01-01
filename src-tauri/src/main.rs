@@ -67,6 +67,8 @@ fn main() {
             app.manage(tray);
             Ok(())
         })
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // 2e lancement pendant que l'app vit dans le tray : la fenêtre
